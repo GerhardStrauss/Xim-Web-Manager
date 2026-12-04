@@ -83,7 +83,12 @@ export const AndroidApkModal: React.FC<AndroidApkModalProps> = ({
         const fallbackApkUrl = `https://github.com/${cleanRepo}/releases/download/${RELEASE_TAG}/XIM4-Web-Manager-SPP.apk`;
 
         setReleaseInfo({
-          publishedAt: data.published_at || new Date().toISOString(),
+          publishedAt:
+            apkAsset?.updated_at ||
+            zipAsset?.updated_at ||
+            data.updated_at ||
+            data.published_at ||
+            new Date().toISOString(),
           zipUrl: zipAsset?.browser_download_url || fallbackZipUrl,
           apkUrl: apkAsset?.browser_download_url || fallbackApkUrl,
           zipSizeMb: zipAsset?.size ? (zipAsset.size / (1024 * 1024)).toFixed(2) : null,
