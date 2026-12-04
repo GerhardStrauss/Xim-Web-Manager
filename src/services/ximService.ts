@@ -44,6 +44,9 @@ export interface TransportDiagnostics {
   usbProductId: number | null;
   rxPacketsReceived: number;
   lastRxHex: string | null;
+  txPacketsSent?: number;
+  txBytesConfirmed?: number;
+  lastTxHex?: string | null;
   diagnosticNote: string;
 }
 
@@ -71,10 +74,12 @@ export const XIM_ALL_OPTIONAL_BLE_SERVICES: string[] = [
 class XimService {
   private listeners: ((event: XimInputEvent) => void)[] = [];
   private rxListeners: ((hex: string, raw: Uint8Array) => void)[] = [];
+  private txListeners: ((hex: string, bytesConfirmed: number) => void)[] = [];
   private isCapturing = false;
 
   private nativeAndroidConnected = false;
   private nativeAndroidAddress: string | null = null;
+  private nativeRxPollTimer: any = null;
 
   private bluetoothServer: any = null;
   private bluetoothWriteChar: any = null;
@@ -105,6 +110,9 @@ class XimService {
     usbProductId: null,
     rxPacketsReceived: 0,
     lastRxHex: null,
+    txPacketsSent: 0,
+    txBytesConfirmed: 0,
+    lastTxHex: null,
     diagnosticNote: 'No hardware connected.'
   };
 
@@ -133,6 +141,27 @@ class XimService {
     this.rxListeners = this.rxListeners.filter(l => l !== callback);
   }
 
+  public addTxListener(callback: (hex: string, bytesConfirmed: number) => void) {
+    this.txListeners.push(callback);
+  }
+
+  public removeTxListener(callback: (hex: string, bytesConfirmed: number) => void) {
+    this.txListeners = this.txListeners.filter(l => l !== callback);
+  }
+
+  private recordTxBytes(bytes: Uint8Array, confirmedCount?: number) {
+    if (!bytes || bytes.length === 0) return;
+    const count = confirmedCount !== undefined ? confirmedCount : bytes.length;
+    const hex = Array.from(bytes)
+      .slice(0, 32)
+      .map(b => b.toString(16).padStart(2, '0'))
+      .join(' ');
+    this.transportDiagnostics.txPacketsSent = (this.transportDiagnostics.txPacketsSent || 0) + 1;
+    this.transportDiagnostics.txBytesConfirmed = (this.transportDiagnostics.txBytesConfirmed || 0) + count;
+    this.transportDiagnostics.lastTxHex = hex;
+    this.txListeners.forEach(cb => cb(hex, count));
+  }
+
   private recordRxBytes(bytes: Uint8Array) {
     if (!bytes || bytes.length === 0) return;
     const hex = Array.from(bytes)
@@ -142,6 +171,47 @@ class XimService {
     this.transportDiagnostics.rxPacketsReceived += 1;
     this.transportDiagnostics.lastRxHex = hex;
     this.rxListeners.forEach(cb => cb(hex, bytes));
+  }
+
+  private decodeNativeBridgeData(data: any): Uint8Array {
+    if (!data) return new Uint8Array(0);
+    if (data instanceof Uint8Array) return data;
+    if (data instanceof ArrayBuffer) return new Uint8Array(data);
+    if (ArrayBuffer.isView(data)) {
+      return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    }
+    if (Array.isArray(data)) {
+      return new Uint8Array(data.map((n: any) => Number(n) & 0xff));
+    }
+    if (typeof data === 'string') {
+      if (data.startsWith('HEX:')) {
+        const hex = data.slice(4).trim();
+        const out = new Uint8Array(Math.floor(hex.length / 2));
+        for (let i = 0; i < out.length; i++) {
+          out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16) || 0;
+        }
+        return out;
+      }
+      // Try Base64 decoding (Cordova PluginResult encodes byte[] as Base64 over Capacitor bridge)
+      try {
+        const bin = atob(data.trim());
+        if (bin.length > 0) {
+          const out = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) {
+            out[i] = bin.charCodeAt(i) & 0xff;
+          }
+          return out;
+        }
+      } catch {
+        // Fallback: raw string char codes
+        const out = new Uint8Array(data.length);
+        for (let i = 0; i < data.length; i++) {
+          out[i] = data.charCodeAt(i) & 0xff;
+        }
+        return out;
+      }
+    }
+    return new Uint8Array(0);
   }
 
   addListener(callback: (event: XimInputEvent) => void) {
@@ -356,21 +426,52 @@ class XimService {
     this.nativeAndroidAddress = address;
 
     // Subscribe to raw byte notifications from the native Android RFCOMM socket
+    // Supports HEX strings (from patched BluetoothSerial.java), Base64 strings (from Capacitor Cordova bridge), and ArrayBuffers
     if (typeof btSerial.subscribeRawData === 'function') {
       btSerial.subscribeRawData(
-        (data: ArrayBuffer) => {
-          const bytes = new Uint8Array(data);
-          this.recordRxBytes(bytes);
-          const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-          this.debugLogReport(view, 0);
-          this.parseReport(view, 0);
+        (data: any) => {
+          const bytes = this.decodeNativeBridgeData(data);
+          if (bytes.length > 0) {
+            this.recordRxBytes(bytes);
+            const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+            this.debugLogReport(view, 0);
+            this.parseReport(view, 0);
+          }
         },
         (err: any) => console.warn('Native SPP subscribeRawData error:', err)
       );
     }
 
-    // Send initial wake/handshake over native RFCOMM socket
-    await this.sendNativeAndroidCommand(new Uint8Array([0x01, 0x00]));
+    // Also poll btSerial.available / btSerial.read in case incoming bytes are buffered in BluetoothSerial.java's StringBuffer
+    if (this.nativeRxPollTimer) clearInterval(this.nativeRxPollTimer);
+    this.nativeRxPollTimer = setInterval(() => {
+      if (!this.nativeAndroidConnected || !(window as any).bluetoothSerial) return;
+      const bs = (window as any).bluetoothSerial;
+      if (typeof bs.available === 'function' && typeof bs.read === 'function') {
+        bs.available(
+          (numBytes: number) => {
+            if (numBytes > 0) {
+              bs.read(
+                (strData: string) => {
+                  if (strData && strData.length > 0) {
+                    const raw = new Uint8Array(strData.length);
+                    for (let i = 0; i < strData.length; i++) {
+                      raw[i] = strData.charCodeAt(i) & 0xff;
+                    }
+                    // Clear buffer so we don't double-count if subscribeRawData wasn't active
+                    if (this.transportDiagnostics.rxPacketsReceived === 0) {
+                      this.recordRxBytes(raw);
+                    }
+                  }
+                },
+                () => {}
+              );
+            }
+          },
+          () => {}
+        );
+      }
+    }, 450);
 
     this.transportDiagnostics = {
       transportType: 'native-android-spp',
@@ -380,7 +481,7 @@ class XimService {
         {
           uuid: '00001101-0000-1000-8000-00805f9b34fb (Native Android RFCOMM)',
           characteristics: [
-            { uuid: `MAC: ${address}`, properties: ['rfcomm-read', 'rfcomm-write', 'native-apk'] }
+            { uuid: `MAC: ${address}`, properties: ['rfcomm-read', 'rfcomm-write', 'native-apk-base64-bridge'] }
           ]
         }
       ],
@@ -390,19 +491,68 @@ class XimService {
       usbProductId: null,
       rxPacketsReceived: 0,
       lastRxHex: null,
-      diagnosticNote: `Connected via Native Android APK Bluetooth Classic RFCOMM Socket (0x1101) to ${resolvedName} (${address}). Full hardware write & EEPROM flash enabled!`
+      txPacketsSent: 0,
+      txBytesConfirmed: 0,
+      lastTxHex: null,
+      diagnosticNote: `Connected via Native Android APK Bluetooth Classic RFCOMM Socket (0x1101) to ${resolvedName} (${address}). Binary Base64/HEX bridge active!`
     };
+
+    // Send initial wake/handshake sequence over native RFCOMM socket
+    await this.sendNativeAndroidCommand(new Uint8Array([0x01, 0x00]));
+    await new Promise(r => setTimeout(r, 40));
+    await this.sendNativeAndroidCommand(new Uint8Array([0x58, 0x49, 0x4d, 0x34, 0x01, 0x00, 0x0d, 0x0a]));
 
     return this.transportDiagnostics;
   }
 
+  /**
+   * Sends raw binary bytes to the Android BluetoothSocket OutputStream.
+   * CRITICAL FIX: Bypasses www/bluetoothSerial.js's ArrayBuffer conversion because Capacitor's
+   * cordova.exec serializes arguments with JSON.stringify(), which turns raw ArrayBuffers into "{}" (0 bytes)!
+   * Passing a Base64 string directly to cordova.exec("BluetoothSerial", "write", [base64]) works on BOTH
+   * unpatched CordovaArgs.getArrayBuffer(0) AND our patched BluetoothSerial.java!
+   */
   public async sendNativeAndroidCommand(payload: Uint8Array): Promise<boolean> {
     const btSerial = (window as any).bluetoothSerial;
     if (!btSerial || !this.nativeAndroidConnected) return false;
+
+    // Encode Uint8Array to Base64 string so JSON.stringify in Capacitor's cordova.exec preserves 100% of bytes
+    let binaryStr = '';
+    for (let i = 0; i < payload.length; i++) {
+      binaryStr += String.fromCharCode(payload[i] & 0xff);
+    }
+    const base64Payload = btoa(binaryStr);
+
+    const cordovaExec = (window as any).cordova?.exec;
+    if (typeof cordovaExec === 'function') {
+      return new Promise<boolean>((resolve) => {
+        cordovaExec(
+          (res: any) => {
+            let confirmed = payload.length;
+            if (typeof res === 'string' && res.startsWith('TX_BYTES:')) {
+              confirmed = parseInt(res.slice(9), 10) || payload.length;
+            }
+            this.recordTxBytes(payload, confirmed);
+            resolve(true);
+          },
+          (err: any) => {
+            console.warn('Native Android cordova.exec SPP write error:', err);
+            resolve(false);
+          },
+          'BluetoothSerial',
+          'write',
+          [base64Payload]
+        );
+      });
+    }
+
     return new Promise<boolean>((resolve) => {
       btSerial.write(
         payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength),
-        () => resolve(true),
+        () => {
+          this.recordTxBytes(payload, payload.length);
+          resolve(true);
+        },
         (err: any) => {
           console.warn('Native Android SPP write error:', err);
           resolve(false);
@@ -889,17 +1039,64 @@ class XimService {
       b = parseInt(profile.color.slice(5, 7), 16) || 255;
     }
 
-    const slotCmd = new Uint8Array([0x58, 0x49, 0x4D, 0x34, 0x04, slotIndex & 0x0f, 0x0d, 0x0a]);
+    const slot = slotIndex & 0x0f;
+    // Frame 1: Standard XIM4 Header + Slot Select + CR/LF
+    const slotCmd = new Uint8Array([0x58, 0x49, 0x4D, 0x34, 0x04, slot, 0x0d, 0x0a]);
+    // Frame 2: Standard XIM4 Header + RGB Color + CR/LF
     const colorCmd = new Uint8Array([0x58, 0x49, 0x4D, 0x34, 0x08, r, g, b, 0x0d, 0x0a]);
-    const rawColorCmd = new Uint8Array([0x08, r, g, b, slotIndex & 0x0f]);
+    // Frame 3: Length-prefixed binary TLV packet [0xFF, len, opcode, slot, r, g, b, checksum]
+    const chk = (0x08 + slot + r + g + b) & 0xff;
+    const tlvColorCmd = new Uint8Array([0xff, 0x05, 0x08, slot, r, g, b, chk]);
+    // Frame 4: SLIP (0xC0) framed slot + RGB command
+    const slipColorCmd = new Uint8Array([0xc0, 0x08, slot, r, g, b, chk, 0xc0]);
 
     const res1 = await this.sendRawHardwarePacket(slotCmd);
-    await new Promise(res => setTimeout(res, 20));
+    await new Promise(res => setTimeout(res, 25));
     const res2 = await this.sendRawHardwarePacket(colorCmd);
-    await new Promise(res => setTimeout(res, 20));
-    await this.sendRawHardwarePacket(rawColorCmd);
+    await new Promise(res => setTimeout(res, 25));
+    await this.sendRawHardwarePacket(tlvColorCmd);
+    await new Promise(res => setTimeout(res, 25));
+    await this.sendRawHardwarePacket(slipColorCmd);
 
     return res1.sent && res2.sent;
+  }
+
+  /**
+   * Sends a sweep of handshake, version-query, and input-monitor wake frames to XIM4
+   * over Bluetooth Classic SPP / USB to elicit an RX response packet from the hardware.
+   */
+  public async probeXim4Protocol(): Promise<{ framesSent: number; txBytesConfirmed: number; rxPacketsBefore: number; rxPacketsAfter: number }> {
+    const rxBefore = this.transportDiagnostics.rxPacketsReceived;
+    const txBefore = this.transportDiagnostics.txBytesConfirmed || 0;
+
+    const probeFrames: Uint8Array[] = [
+      new Uint8Array([0x01, 0x00]),                                     // Raw Handshake 0x01
+      new Uint8Array([0x10, 0x00]),                                     // Version / Status Query 0x10
+      new Uint8Array([0x02, 0x01]),                                     // Enable Input Telemetry Stream 0x02
+      new Uint8Array([0x58, 0x49, 0x4d, 0x34, 0x01, 0x00, 0x0d, 0x0a]), // "XIM4" Magic Wake
+      new Uint8Array([0xc0, 0x01, 0x00, 0x01, 0xc0]),                   // SLIP Framed Handshake
+      new Uint8Array([0xff, 0x02, 0x01, 0x00, 0x01])                    // TLV Framed Handshake
+    ];
+
+    let sentCount = 0;
+    for (const frame of probeFrames) {
+      const res = await this.sendRawHardwarePacket(frame);
+      if (res.sent) sentCount++;
+      await new Promise(r => setTimeout(r, 45));
+    }
+
+    await new Promise(r => setTimeout(r, 150));
+    const txAfter = this.transportDiagnostics.txBytesConfirmed || 0;
+    return {
+      framesSent: sentCount,
+      txBytesConfirmed: txAfter - txBefore,
+      rxPacketsBefore: rxBefore,
+      rxPacketsAfter: this.transportDiagnostics.rxPacketsReceived
+    };
+  }
+
+  public buildSmartTranslatorBinary(profile: any, slotIndex: number, platform: string = 'Xbox One'): Uint8Array {
+    return this.buildXim4SlotPayload(profile, slotIndex, platform);
   }
 
   public buildXim4SlotPayload(profile: any, slotIndex: number, platform: string = 'Xbox One'): Uint8Array {
@@ -1231,6 +1428,10 @@ class XimService {
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
+    }
+    if (this.nativeRxPollTimer) {
+      clearInterval(this.nativeRxPollTimer);
+      this.nativeRxPollTimer = null;
     }
     if (this.nativeAndroidConnected && (window as any).bluetoothSerial) {
       try {

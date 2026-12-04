@@ -75,14 +75,77 @@ if (fs.existsSync(mainActPath)) {
   console.log('Patched MainActivity.java with Android 12-14+ BLUETOOTH_CONNECT & BLUETOOTH_SCAN runtime permission prompt');
 }
 
-// 3. Patch BluetoothSerial.java in cordova-plugin-bluetooth-serial so ACCESS_COARSE_LOCATION check does not block Android 12+ discovery
+// 3. Patch BluetoothSerial.java in cordova-plugin-bluetooth-serial:
+//    a) Bypass ACCESS_COARSE_LOCATION check on Android 12+ (API 31+)
+//    b) Fix Capacitor Cordova bridge ArrayBuffer->"{}" bug on WRITE by decoding "HEX:..." strings, JSONArrays, or Base64
+//       and returning "TX_BYTES:<count>" from Java after writing to the RFCOMM OutputStream.
+//    c) Fix Capacitor Cordova bridge binary PluginResult issue on subscribeRawData by sending "HEX:..." strings to JS.
 const btSerialPath = 'android/capacitor-cordova-android-plugins/src/main/java/com/megster/cordova/BluetoothSerial.java';
 if (fs.existsSync(btSerialPath)) {
   let btCode = fs.readFileSync(btSerialPath, 'utf8');
+
+  // a) Android 12+ discovery permission fix
   btCode = btCode.replace(
     'if (cordova.hasPermission(ACCESS_COARSE_LOCATION)) {',
     'if (android.os.Build.VERSION.SDK_INT >= 31 || cordova.hasPermission(ACCESS_COARSE_LOCATION)) {'
   );
+
+  // b) Fix WRITE action so raw binary bytes are never lost across Capacitor's JSON bridge
+  const writeTargetRegex = /byte\[\]\s+data\s*=\s*args\.getArrayBuffer\(0\);\s*bluetoothSerialService\.write\(data\);\s*callbackContext\.success\(\);/;
+  const writeReplacement = [
+    'byte[] data = null;',
+    '            String rawStr = args.optString(0);',
+    '            if (rawStr != null && rawStr.startsWith("HEX:")) {',
+    '                String hex = rawStr.substring(4);',
+    '                int len = hex.length();',
+    '                data = new byte[len / 2];',
+    '                for (int i = 0; i < len; i += 2) {',
+    '                    data[i / 2] = (byte) ((Character.digit(hex.charAt(i), 16) << 4)',
+    '                                         + Character.digit(hex.charAt(i + 1), 16));',
+    '                }',
+    '            } else {',
+    '                org.json.JSONArray arr = args.optJSONArray(0);',
+    '                if (arr != null) {',
+    '                    data = new byte[arr.length()];',
+    '                    for (int i = 0; i < arr.length(); i++) {',
+    '                        data[i] = (byte) (arr.optInt(i) & 0xFF);',
+    '                    }',
+    '                } else {',
+    '                    data = args.getArrayBuffer(0);',
+    '                }',
+    '            }',
+    '            if (data != null && data.length > 0) {',
+    '                bluetoothSerialService.write(data);',
+    '                callbackContext.success("TX_BYTES:" + data.length);',
+    '            } else {',
+    '                callbackContext.error("JAVA_WRITE_0_BYTES");',
+    '            }'
+  ].join('\n');
+
+  if (writeTargetRegex.test(btCode)) {
+    btCode = btCode.replace(writeTargetRegex, writeReplacement);
+    console.log('Patched BluetoothSerial.java WRITE action with HEX/JSONArray/Base64 binary bridge support');
+  } else {
+    console.warn('Could not match WRITE block in BluetoothSerial.java');
+  }
+
+  // c) Fix sendRawDataToSubscriber so incoming bytes from XIM4 are sent as "HEX:..." strings as well
+  const rxTargetRegex = /PluginResult\s+result\s*=\s*new\s+PluginResult\(PluginResult\.Status\.OK,\s*data\);/;
+  const rxReplacement = [
+    'StringBuilder hexSb = new StringBuilder("HEX:");',
+    '            for (byte b : data) {',
+    '                hexSb.append(String.format("%02x", b & 0xFF));',
+    '            }',
+    '            PluginResult result = new PluginResult(PluginResult.Status.OK, hexSb.toString());'
+  ].join('\n');
+
+  if (rxTargetRegex.test(btCode)) {
+    btCode = btCode.replace(rxTargetRegex, rxReplacement);
+    console.log('Patched BluetoothSerial.java sendRawDataToSubscriber with HEX string bridge support');
+  } else {
+    console.warn('Could not match sendRawDataToSubscriber block in BluetoothSerial.java');
+  }
+
   fs.writeFileSync(btSerialPath, btCode, 'utf8');
-  console.log('Patched BluetoothSerial.java for Android 12-14+ discovery compatibility');
+  console.log('Saved patched BluetoothSerial.java');
 }

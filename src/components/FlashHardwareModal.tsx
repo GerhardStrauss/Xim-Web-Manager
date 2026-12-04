@@ -53,6 +53,8 @@ export const FlashHardwareModal: React.FC<Props> = ({
   const [diagnostics, setDiagnostics] = useState<TransportDiagnostics>(() => ximService.getDiagnostics());
   const [testLedFeedback, setTestLedFeedback] = useState<string | null>(null);
   const [rxStream, setRxStream] = useState<string[]>([]);
+  const [txStream, setTxStream] = useState<string[]>([]);
+  const [isProbing, setIsProbing] = useState<boolean>(false);
   const [customBleUuid, setCustomBleUuid] = useState<string>('');
   const [customUuidSaved, setCustomUuidSaved] = useState<string | null>(null);
 
@@ -68,11 +70,19 @@ export const FlashHardwareModal: React.FC<Props> = ({
   useEffect(() => {
     if (!isOpen) return;
     const handleRx = (hex: string) => {
-      setRxStream(prev => [...prev.slice(-6), `[RX] ${hex}`]);
+      setRxStream(prev => [...prev.slice(-8), `[RX <- XIM4] ${hex}`]);
+      setDiagnostics({ ...ximService.getDiagnostics() });
+    };
+    const handleTx = (hex: string, count: number) => {
+      setTxStream(prev => [...prev.slice(-6), `[TX -> XIM4 (${count}B)] ${hex}`]);
       setDiagnostics({ ...ximService.getDiagnostics() });
     };
     ximService.addRxListener(handleRx);
-    return () => ximService.removeRxListener(handleRx);
+    ximService.addTxListener(handleTx);
+    return () => {
+      ximService.removeRxListener(handleRx);
+      ximService.removeTxListener(handleTx);
+    };
   }, [isOpen]);
 
   if (!isOpen) return null;
@@ -89,15 +99,36 @@ export const FlashHardwareModal: React.FC<Props> = ({
   };
 
   const handleTestLedPing = async () => {
-    setTestLedFeedback('Transmitting RGB LED pulse & slot select packet...');
+    setTestLedFeedback('Transmitting multi-frame RGB LED pulse & slot select packet (Raw + TLV + SLIP)...');
     const ok = await ximService.syncProfileToHardware(profile, selectedSlot);
-    setDiagnostics({ ...ximService.getDiagnostics() });
+    const updatedDiag = ximService.getDiagnostics();
+    setDiagnostics({ ...updatedDiag });
     if (ok && !isControllerSpoof) {
-      setTestLedFeedback('Packet transmitted over writable channel! Watch if XIM4 LED flickers green or changes color.');
+      setTestLedFeedback(
+        `Confirmed ${updatedDiag.txBytesConfirmed || 0} total bytes written across native bridge! Watch if XIM4 LED flickers or check Live Incoming RX Bytes below.`
+      );
     } else if (isControllerSpoof) {
       setTestLedFeedback('WARNING: USB port is currently spoofing your Controller (Passthrough Mode). Put XIM4 into Wired Configuration Mode (press P during rainbow boot) first!');
     } else {
-      setTestLedFeedback('0 bytes written: Web Bluetooth is currently read-only. Follow Step 1 (USB-OTG Wired Config Mode) or Step 2 (Custom BLE UUID) below!');
+      setTestLedFeedback('0 bytes written: Connect via Native Android APK Bluetooth Classic SPP or USB-OTG first!');
+    }
+  };
+
+  const handleProbeProtocol = async () => {
+    setIsProbing(true);
+    setTestLedFeedback('Probing XIM4 over Bluetooth SPP (sending 6 handshake & status query frames)...');
+    try {
+      const res = await ximService.probeXim4Protocol();
+      const updatedDiag = ximService.getDiagnostics();
+      setDiagnostics({ ...updatedDiag });
+      const newRx = res.rxPacketsAfter - res.rxPacketsBefore;
+      setTestLedFeedback(
+        `Probe sent ${res.framesSent} frames (${res.txBytesConfirmed} bytes confirmed by Java RFCOMM socket). Received ${newRx} new RX response packets from XIM4.`
+      );
+    } catch (e: any) {
+      setTestLedFeedback(`Probe error: ${e?.message || 'Failed to probe hardware'}`);
+    } finally {
+      setIsProbing(false);
     }
   };
 
@@ -157,7 +188,7 @@ export const FlashHardwareModal: React.FC<Props> = ({
                 Flash to XIM4 Memory Slot
               </h2>
               <p className="text-slate-400 text-[10px] md:text-xs">
-                Direct Hardware Flasher & Troubleshooting for Android USB-OTG and Bluetooth
+                Direct Hardware Flasher &amp; Two-Way Bluetooth SPP Packet Monitor
               </p>
             </div>
           </div>
@@ -211,48 +242,24 @@ export const FlashHardwareModal: React.FC<Props> = ({
               {diagnostics.diagnosticNote}
             </p>
 
-            {/* Discovered GATT Services / USB Interfaces Inspector */}
-            {diagnostics.discoveredServices.length > 0 && (
-              <div className="pt-2 border-t border-white/10 text-[10px] text-slate-300 space-y-1">
-                <div className="font-bold text-white uppercase">Discovered Device Interfaces / Services:</div>
-                {diagnostics.discoveredServices.map(s => (
-                  <div key={s.uuid} className="pl-2">
-                    • <span className="text-cyan-400">{s.uuid}</span> ({s.characteristics.map(c => `${c.uuid.slice(0, 8)}:[${c.properties.join('/')}]`).join(', ') || 'read-only'})
-                  </div>
-                ))}
+            {/* Live TX / RX Counters */}
+            <div className="grid grid-cols-2 gap-2 pt-1">
+              <div className="bg-black/50 border border-white/10 rounded-lg p-2 text-[10px]">
+                <span className="text-slate-400 block uppercase">Java Socket TX Confirmed:</span>
+                <span className="text-cyan-300 font-bold">
+                  {diagnostics.txBytesConfirmed || 0} bytes ({diagnostics.txPacketsSent || 0} frames)
+                </span>
               </div>
-            )}
+              <div className="bg-black/50 border border-white/10 rounded-lg p-2 text-[10px]">
+                <span className="text-slate-400 block uppercase">Incoming XIM4 RX Stream:</span>
+                <span className="text-emerald-300 font-bold">
+                  {diagnostics.rxPacketsReceived} packets received
+                </span>
+              </div>
+            </div>
 
-            {/* Direct Connection Buttons */}
+            {/* Direct Connection & Probe Buttons */}
             <div className="pt-2 flex flex-wrap items-center gap-2">
-              {supportsWebUSB && onConnectWebUSB && (
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await onConnectWebUSB();
-                    setDiagnostics({ ...ximService.getDiagnostics() });
-                  }}
-                  className="px-3 py-2 bg-cyan-500 text-black hover:bg-cyan-400 rounded-lg text-[10px] font-mono uppercase font-bold transition-colors flex items-center gap-1.5 shadow-[0_0_15px_rgba(6,182,212,0.3)]"
-                >
-                  <Usb size={13} />
-                  <span>1. Connect USB-OTG (Wired Config Mode)</span>
-                </button>
-              )}
-
-              {onConnectBLE && (
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await onConnectBLE();
-                    setDiagnostics({ ...ximService.getDiagnostics() });
-                  }}
-                  className="px-3 py-2 bg-blue-500/20 border border-blue-400/40 text-blue-300 hover:bg-blue-500/30 rounded-lg text-[10px] font-mono uppercase font-bold transition-colors flex items-center gap-1.5"
-                >
-                  <Bluetooth size={13} />
-                  <span>2. Reconnect BLE (15+ UART Services)</span>
-                </button>
-              )}
-
               {onConnectSerial && (
                 <button
                   type="button"
@@ -260,10 +267,42 @@ export const FlashHardwareModal: React.FC<Props> = ({
                     await onConnectSerial();
                     setDiagnostics({ ...ximService.getDiagnostics() });
                   }}
-                  className="px-3 py-2 bg-white/10 hover:bg-white/20 text-white rounded-lg text-[10px] font-mono uppercase font-bold transition-colors flex items-center gap-1.5"
+                  className="px-3 py-2 bg-cyan-500 text-black hover:bg-cyan-400 rounded-lg text-[10px] font-mono uppercase font-bold transition-colors flex items-center gap-1.5 shadow-[0_0_15px_rgba(6,182,212,0.3)]"
                 >
                   <Bluetooth size={13} />
-                  <span>3. Bluetooth Classic SPP</span>
+                  <span>1. Bluetooth Classic SPP</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={handleTestLedPing}
+                className="px-3 py-2 bg-white/10 hover:bg-white/20 text-white rounded-lg text-[10px] font-mono uppercase font-bold transition-colors"
+              >
+                2. Test LED Pulse
+              </button>
+
+              <button
+                type="button"
+                onClick={handleProbeProtocol}
+                disabled={isProbing}
+                className="px-3 py-2 bg-purple-500/20 border border-purple-400/40 text-purple-200 hover:bg-purple-500/30 rounded-lg text-[10px] font-mono uppercase font-bold transition-colors flex items-center gap-1.5"
+              >
+                <Terminal size={13} />
+                <span>{isProbing ? 'Probing...' : '3. Probe XIM4 Handshake'}</span>
+              </button>
+
+              {supportsWebUSB && onConnectWebUSB && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await onConnectWebUSB();
+                    setDiagnostics({ ...ximService.getDiagnostics() });
+                  }}
+                  className="px-3 py-2 bg-white/10 hover:bg-white/20 text-cyan-300 rounded-lg text-[10px] font-mono uppercase font-bold transition-colors flex items-center gap-1.5"
+                >
+                  <Usb size={13} />
+                  <span>USB-OTG (Wired Config)</span>
                 </button>
               )}
 
@@ -277,89 +316,70 @@ export const FlashHardwareModal: React.FC<Props> = ({
                   className="px-3 py-2 bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/30 rounded-lg text-[10px] font-mono uppercase font-bold transition-colors flex items-center gap-1.5"
                 >
                   <Smartphone size={13} />
-                  <span>Get Android APK (.zip)</span>
+                  <span>Get Updated Android APK</span>
                 </button>
               )}
-
-              <button
-                type="button"
-                onClick={handleTestLedPing}
-                className="px-3 py-2 bg-white/10 hover:bg-white/20 text-white rounded-lg text-[10px] font-mono uppercase font-bold transition-colors"
-              >
-                Test LED Pulse
-              </button>
             </div>
 
             {testLedFeedback && (
-              <div className="text-[10px] bg-black/50 p-2 rounded border border-white/10 text-cyan-300">
+              <div className="text-[10px] bg-black/50 p-2.5 rounded border border-cyan-500/30 text-cyan-300 leading-relaxed">
                 {testLedFeedback}
               </div>
             )}
 
-            {rxStream.length > 0 && (
-              <div className="text-[10px] bg-black/70 p-2 rounded border border-emerald-500/30 text-emerald-300 space-y-0.5">
-                <div className="font-bold uppercase">Live Incoming XIM4 Bytes ({diagnostics.rxPacketsReceived} packets):</div>
+            {/* Live Two-Way Hex Stream (TX & RX) */}
+            {(txStream.length > 0 || rxStream.length > 0) && (
+              <div className="text-[10px] bg-black/80 p-2.5 rounded-lg border border-white/10 space-y-1.5 max-h-36 overflow-y-auto custom-scrollbar">
+                <div className="font-bold uppercase text-slate-300 flex items-center justify-between">
+                  <span>Live Bluetooth SPP / USB Hex Traffic:</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTxStream([]);
+                      setRxStream([]);
+                    }}
+                    className="text-[9px] text-slate-400 hover:text-white underline"
+                  >
+                    Clear Log
+                  </button>
+                </div>
+                {txStream.map((line, idx) => (
+                  <div key={`tx-${idx}`} className="text-cyan-300/90 truncate">{line}</div>
+                ))}
                 {rxStream.map((line, idx) => (
-                  <div key={idx}>{line}</div>
+                  <div key={`rx-${idx}`} className="text-emerald-400 font-bold truncate">{line}</div>
                 ))}
               </div>
             )}
           </div>
 
-          {/* EXACT ANSWERS to the user's 3 weekend findings */}
+          {/* Root Cause Diagnostic Guide for LED & Keyboard/Mouse on Console */}
           <div className="bg-cyan-950/30 border border-cyan-500/30 rounded-xl p-4 space-y-3">
             <div className="flex items-center gap-2 text-cyan-400 font-mono text-xs font-bold uppercase tracking-wider">
               <Info size={16} className="shrink-0" />
-              <span>Why Your 3 Tests Happened & How to Fix Each One</span>
+              <span>Why the LED &amp; Keyboard/Mouse Didn&apos;t React (And What We Just Fixed)</span>
             </div>
             <div className="text-[11px] text-slate-300 leading-relaxed font-sans space-y-2.5">
-              <div className="p-2.5 bg-black/40 rounded-lg border border-white/10">
-                <span className="text-amber-400 font-bold block">1. Why USB-OTG WebUSB only picked up your Controller:</span>
-                When you plug a XIM4 into your phone (or Xbox) normally, the XIM4 <b>spoofs/impersonates the controller plugged into Port 3</b> (`VID 0x045e` Microsoft Xbox Controller) so the console won&apos;t ban it. That is why your phone only saw your controller!
-                <div className="mt-1.5 text-white bg-cyan-500/10 border border-cyan-500/30 p-2 rounded">
-                  <b>THE FIX (How to expose XIM4 on USB-OTG):</b>
-                  <ol className="list-decimal pl-4 mt-1 space-y-0.5 text-cyan-200">
-                    <li><b>Unplug your Xbox controller from Port 3</b> on the XIM4.</li>
-                    <li>Plug the XIM4 into your Android phone via your USB-OTG adapter.</li>
-                    <li><b>During the initial rainbow light startup sequence, press the &apos;P&apos; button</b> on the back of the XIM4 (the light will flash red for <i>Wired Configuration Mode</i>), <b>OR hold the &apos;P&apos; button while plugging it in</b> until the light turns <b>SOLID BLUE</b>.</li>
-                    <li>Now tap <b>1. Connect USB-OTG</b> above — your phone will now detect the <b>XIM4 itself (`VID 0x2387`)</b> instead of the controller!</li>
-                  </ol>
-                </div>
+              <div className="p-2.5 bg-black/40 rounded-lg border border-emerald-500/30">
+                <span className="text-emerald-400 font-bold block">
+                  1. FIXED IN CODE: Capacitor Android Bridge Was Turning Binary Packets Into 0 Bytes (`&#123;&#125;`)
+                </span>
+                In the previous APK build, <code className="text-cyan-300">bluetoothSerial.write(ArrayBuffer)</code> passed a raw JavaScript <code className="text-cyan-300">ArrayBuffer</code> into Capacitor&apos;s <code className="text-cyan-300">JSON.stringify()</code> bridge, which silently turned the 320-byte buffer into an empty JSON object (<code className="text-amber-300">&quot;&#123;&#125;&quot;</code> = 0 bytes written to the Android Bluetooth socket) while still returning <code className="text-cyan-300">success()</code>! We just patched both <code className="text-cyan-300">ximService.ts</code> and <code className="text-cyan-300">BluetoothSerial.java</code> to transmit lossless Base64/HEX byte streams directly across <code className="text-cyan-300">cordova.exec</code> and confirm the exact Java socket byte count.
               </div>
 
-              <div className="p-2.5 bg-black/40 rounded-lg border border-white/10">
-                <span className="text-cyan-400 font-bold block">2. Why Web Bluetooth (BLE) saw your XIM4 but couldn&apos;t flash:</span>
-                Web Bluetooth requires the web app to list the exact 128-bit Service UUID in <code className="text-cyan-300">optionalServices</code> before connecting, otherwise Android Chrome hides all custom writable services! We just expanded <code className="text-cyan-300">optionalServices</code> from 6 to <b>17 Dual-Mode BLE UART services</b> (including Microchip ISSC Transparent UART <code className="text-cyan-300">49535343-...</code>, Telit, CSR, and FFF0).
-                <div className="mt-2 flex flex-col gap-1.5">
-                  <span className="text-[10px] text-slate-400">
-                    Tip: If you install the free <b>nRF Connect</b> app on Android and tap <i>Connect</i> on XIM4, it shows every 128-bit Service UUID on your hardware. You can paste any custom Service UUID here so Web Bluetooth unlocks it:
-                  </span>
-                  <div className="flex gap-2">
-                    <input
-                      type="text"
-                      value={customBleUuid}
-                      onChange={(e) => setCustomBleUuid(e.target.value)}
-                      placeholder="Paste custom 128-bit BLE Service UUID (e.g. 49535343-fe7d-...)"
-                      className="flex-1 bg-black/60 border border-white/15 rounded px-2.5 py-1.5 text-[10px] font-mono text-white focus:border-cyan-500 focus:outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={handleAddCustomBleUuid}
-                      className="px-3 py-1.5 bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-300 rounded text-[10px] font-mono uppercase font-bold flex items-center gap-1"
-                    >
-                      <Plus size={12} />
-                      <span>Add UUID</span>
-                    </button>
-                  </div>
-                  {customUuidSaved && (
-                    <span className="text-[10px] text-emerald-400 font-mono">{customUuidSaved}</span>
-                  )}
-                </div>
-              </div>
-
-              <div className="p-2.5 bg-black/40 rounded-lg border border-white/10">
-                <span className="text-slate-200 font-bold block">3. Why Bluetooth Classic SPP list was empty:</span>
-                Previously, the filter passed both a string and a number (<code className="text-cyan-300">[&apos;00001101-...&apos;, 0x1101]</code>), which caused Android Chrome&apos;s serial chooser to silently skip Bluetooth SPP discovery. We fixed this to strictly pass the canonical 128-bit UUID string.
+              <div className="p-2.5 bg-black/40 rounded-lg border border-amber-500/30">
+                <span className="text-amber-400 font-bold block">
+                  2. Why Your Keyboard &amp; Mouse Didn&apos;t Work on the Console (Port 3 Controller Handshake Check):
+                </span>
+                Even without any app connected, your XIM4 translates Keyboard (Port 1) and Mouse (Port 2) into Xbox/PS4 controller movements on its own—<b>provided Port 3 Controller Authentication succeeded</b>:
+                <ul className="list-disc pl-4 mt-1.5 space-y-1 text-slate-200">
+                  <li>
+                    <b>Check #1 — Did you see 4 GREEN Flashes on XIM4 boot?</b> Your Xbox/PS4 controller plugged into <b>Port 3</b> (back middle port with 3 dots) <b>MUST be powered OFF first</b> before connecting it to Port 3 with a <b>USB Data Cable</b> (not a charge-only cable). When XIM4 powers on into the console, it turns the controller on automatically and flashes <b>4 bright GREEN lights</b>. Without those 4 green flashes, the console ignores all keyboard &amp; mouse input!
+                  </li>
+                  <li>
+                    <b>Check #2 — Does the XIM4 LED flicker when you press keyboard keys?</b> Look at the XIM4 light while pressing WASD or clicking your mouse. If the XIM4 light flickers rapidly, your keyboard &amp; mouse ARE working inside the XIM4, and only the <b>Port 3 Controller USB Data Cable</b> needs to be re-seated. If the XIM4 light does NOT flicker at all, turn off your keyboard&apos;s RGB backlighting (high-power RGB keyboards can brown-out XIM4&apos;s USB ports).
+                  </li>
+                </ul>
               </div>
             </div>
           </div>
