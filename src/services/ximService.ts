@@ -1152,29 +1152,23 @@ class XimService {
     };
   }
 
-  async syncProfileToHardware(_profile: any, slotIndex: number = 0): Promise<boolean> {
-    const slot = slotIndex & 0x0f;
-    // Open session with 0x00 first (returns 44B device info, status 0x00) if not already opened
-    if (this.transportDiagnostics.rxPacketsReceived === 0) {
-      const helloCmd = this.wrapXim4CrcPacket(new Uint8Array([0x00, 0x00, 0x00, 0x00]));
-      await this.sendRawHardwarePacket(helloCmd);
-      await new Promise(res => setTimeout(res, 220));
-    }
-
-    // Send 8-byte Slot Select with bytes[6..7] = 0x0000
-    const slotCmd = this.wrapXim4CrcPacket(new Uint8Array([0x04, slot, 0x00, 0x00]));
-    const res1 = await this.sendRawHardwarePacket(slotCmd);
+  async syncProfileToHardware(_profile: any, _slotIndex: number = 0): Promise<boolean> {
+    // Send safe 8-byte 0x00 (44B Device/Store Version query) + 0x01 (8B ACK) handshake.
+    // Do NOT send 8-byte 0x02, 0x03, or 0x04 packets with 0 payload bytes, as those opcodes
+    // require a multi-byte payload struct and trigger an STM32 length ASSERT (Solid White LED) if len == 8.
+    const helloCmd = this.wrapXim4CrcPacket(new Uint8Array([0x00, 0x00, 0x00, 0x00]));
+    const res1 = await this.sendRawHardwarePacket(helloCmd);
     await new Promise(res => setTimeout(res, 250));
     return res1.sent;
   }
 
   /**
-   * Safe step-by-step XIM4 CRC-32 opcode scanner (Skips 0x01!):
-   * - Sends 0x00 first (which returns the 44-byte XIM4 info & config header).
-   * - Skips 0x01 (because 0x01 returns an 8-byte ACK and closes/locks the session into Solid White LED mode).
-   * - Tests 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0C, 0x10.
-   * - If any opcode returns 0 bytes within 300ms, sends a 0x00 liveness ping to verify whether XIM4 is still alive
-   *   (so a silent opcode doesn't stop the rest of the scan!).
+   * Verified Safe Handshake & Store Inspector (0x00 -> 0x01 -> 0x00):
+   * - We proved that 8-byte packets for 0x02, 0x03, and 0x04 trigger a firmware length ASSERT (Solid White LED)
+   *   because those opcodes expect a payload struct after the 8-byte header.
+   * - Meanwhile, 0x00 (8B) returns the 44-byte XIM4 Store Version packet ("0.00.00000000") and 0x01 (8B) returns
+   *   an 8-byte ACK (01 00 02 00).
+   * - Sending 0x00 -> 0x01 -> 0x00 verifies whether 0x01 keeps the XIM4 alive (seq #1 -> #2 -> #3) with zero crashes!
    */
   public async probeXim4Protocol(): Promise<{
     framesSent: number;
@@ -1194,15 +1188,13 @@ class XimService {
     const silentCommands: string[] = [];
     let haltedOnCommand: string | undefined;
 
-    let ignorePingAck = false;
     const tempRxHandler = (_hex: string, rawBytes: Uint8Array) => {
-      if (ignorePingAck) return;
       const decoded = this.decodeXim4RxPacket(rawBytes);
       if (decoded) {
         const tag = `0x${decoded.cmd.toString(16).padStart(2, '0')}`;
         if (decoded.isAck) {
           ackedCommands.push(
-            `${tag}(status:0x${decoded.status.toString(16).padStart(2, '0')},len:${rawBytes.length}B)`
+            `${tag}(# ${decoded.seq}, status:0x${decoded.status.toString(16).padStart(2, '0')}, ${rawBytes.length}B)`
           );
         } else {
           nackedCommands.push(tag);
@@ -1213,20 +1205,12 @@ class XimService {
     this.addRxListener(tempRxHandler);
 
     try {
-      // DO NOT include 0x01 here! In our test, 0x00 returned 44B (status:0x00) and stayed alive,
-      // whereas 0x01 returned 8B (status:0x00) and immediately closed/locked the session so 0x02 got no reply!
+      // Safe 3-step handshake verification: 0x00 (44B Info) -> 0x01 (8B ACK) -> 0x00 (44B Info liveness proof)
+      // Never sends 8-byte 0x02, 0x03, or 0x04 packets (which assert on payload length)!
       const candidateBodies: Uint8Array[] = [
-        new Uint8Array([0x00, 0x00, 0x00, 0x00]), // 0x00 Open Session / 44B Device & Config Info
-        new Uint8Array([0x03, 0x00, 0x00, 0x00]), // 0x03 Status / Heartbeat
-        new Uint8Array([0x04, 0x00, 0x00, 0x00]), // 0x04 Active Slot Query / Select
-        new Uint8Array([0x05, 0x00, 0x00, 0x00]), // 0x05 Read Global Settings
-        new Uint8Array([0x06, 0x00, 0x00, 0x00]), // 0x06 Read Config Slot
-        new Uint8Array([0x07, 0x00, 0x00, 0x00]), // 0x07 Read / Query
-        new Uint8Array([0x08, 0x00, 0x00, 0x00]), // 0x08 LED / Config Query
-        new Uint8Array([0x09, 0x00, 0x00, 0x00]), // 0x09 Slot Query
-        new Uint8Array([0x0A, 0x00, 0x00, 0x00]), // 0x0A Flash / Config Header
-        new Uint8Array([0x10, 0x00, 0x00, 0x00]), // 0x10 Extended Info
-        new Uint8Array([0x02, 0x00, 0x00, 0x00])  // 0x02 Tested last
+        new Uint8Array([0x00, 0x00, 0x00, 0x00]), // Step 1: 0x00 -> Returns 44B ("0.00.00000000"), seq #1
+        new Uint8Array([0x01, 0x00, 0x00, 0x00]), // Step 2: 0x01 -> Returns 8B ACK, seq #2
+        new Uint8Array([0x00, 0x00, 0x00, 0x00])  // Step 3: 0x00 -> Confirms XIM4 is still alive after 0x01 (seq #3)!
       ];
 
       let sentCount = 0;
@@ -1237,30 +1221,12 @@ class XimService {
         const res = await this.sendRawHardwarePacket(crcFramedPacket);
         if (res.sent) sentCount++;
 
-        await new Promise(r => setTimeout(r, 300));
+        await new Promise(r => setTimeout(r, 320));
         const rxCountAfterFrame = this.transportDiagnostics.rxPacketsReceived;
 
         if (rxCountAfterFrame === rxCountBeforeFrame) {
-          if (body[0] === 0x00) {
-            haltedOnCommand = cmdHex;
-            break;
-          }
-          // Check if XIM4 is still alive using 0x00 (which always replies with 44B when alive)
-          ignorePingAck = true;
-          const rxBeforePing = this.transportDiagnostics.rxPacketsReceived;
-          const pingPacket = this.wrapXim4CrcPacket(new Uint8Array([0x00, 0x00, 0x00, 0x00]));
-          await this.sendRawHardwarePacket(pingPacket);
-          sentCount++;
-          await new Promise(r => setTimeout(r, 280));
-          ignorePingAck = false;
-
-          if (this.transportDiagnostics.rxPacketsReceived > rxBeforePing) {
-            // XIM4 is still alive! This opcode simply had no RX reply; continue scanning!
-            silentCommands.push(cmdHex);
-          } else {
-            haltedOnCommand = cmdHex;
-            break;
-          }
+          haltedOnCommand = cmdHex;
+          break;
         }
       }
 

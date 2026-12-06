@@ -358,10 +358,10 @@ export const FlashHardwareModal: React.FC<Props> = ({
 
               <button
                 type="button"
-                onClick={handleTestLedPing}
-                className="px-3 py-2 bg-white/10 hover:bg-white/20 text-white rounded-lg text-[10px] font-mono uppercase font-bold transition-colors"
+                onClick={() => handleTestSingleOpcode(0x00)}
+                className="px-3 py-2 bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/30 rounded-lg text-[10px] font-mono uppercase font-bold transition-colors"
               >
-                2. Test Slot Sync
+                2. Read 0x00 (44B Info)
               </button>
 
               <button
@@ -371,31 +371,15 @@ export const FlashHardwareModal: React.FC<Props> = ({
                 className="px-3 py-2 bg-purple-500/20 border border-purple-400/40 text-purple-200 hover:bg-purple-500/30 rounded-lg text-[10px] font-mono uppercase font-bold transition-colors flex items-center gap-1.5"
               >
                 <Terminal size={13} />
-                <span>{isProbing ? 'Probing...' : '3. Safe Step Probe (No 0x01)'}</span>
+                <span>{isProbing ? 'Probing...' : '3. Safe Handshake (0x00 + 0x01)'}</span>
               </button>
 
               <button
                 type="button"
-                onClick={() => handleTestSingleOpcode(0x00)}
-                className="px-2.5 py-2 bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/30 rounded-lg text-[10px] font-mono uppercase font-bold transition-colors"
-              >
-                Read 0x00 (44B Info)
-              </button>
-
-              <button
-                type="button"
-                onClick={() => handleTestSingleOpcode(0x04)}
+                onClick={() => handleTestSingleOpcode(0x01)}
                 className="px-2.5 py-2 bg-amber-500/15 border border-amber-500/40 text-amber-300 hover:bg-amber-500/25 rounded-lg text-[10px] font-mono uppercase font-bold transition-colors"
               >
-                Test 0x04
-              </button>
-
-              <button
-                type="button"
-                onClick={() => handleTestSingleOpcode(0x06)}
-                className="px-2.5 py-2 bg-amber-500/15 border border-amber-500/40 text-amber-300 hover:bg-amber-500/25 rounded-lg text-[10px] font-mono uppercase font-bold transition-colors"
-              >
-                Test 0x06
+                Test 0x01 (8B ACK)
               </button>
 
               {supportsWebUSB && onConnectWebUSB && (
@@ -464,26 +448,26 @@ export const FlashHardwareModal: React.FC<Props> = ({
           <div className="bg-cyan-950/30 border border-cyan-500/30 rounded-xl p-4 space-y-3">
             <div className="flex items-center gap-2 text-cyan-400 font-mono text-xs font-bold uppercase tracking-wider">
               <Info size={16} className="shrink-0" />
-              <span>What Your Safe Step Probe Screenshot Just Discovered!</span>
+              <span>What the 44-Byte `0x00` Payload (`&quot;0.00.00000000&quot;`) Just Revealed!</span>
             </div>
             <div className="text-[11px] text-slate-300 leading-relaxed font-sans space-y-2.5">
               <div className="p-2.5 bg-black/40 rounded-lg border border-emerald-500/30">
                 <span className="text-emerald-400 font-bold block">
-                  1. Opcode 0x00 Returned a 44-Byte ACK (`status:0x00, len:44B`) &amp; Opcode 0x01 Closed/Locked the Session!
+                  1. Your XIM4 Returned `&quot;0.00.00000000&quot;` (Factory-Reset / Empty Profile Store):
                 </span>
-                In your screenshot, <code className="text-cyan-300">0x00</code> (<code className="text-cyan-300">0e f9 fa 21 00 00 00 00</code>) returned a <b>44-byte XIM4 data packet</b> (<code className="text-emerald-300">2a ab 3e a5 00 00 01 00 ...</code>)! Then <code className="text-amber-300">0x01</code> returned an 8-byte ACK (<code className="text-emerald-300">e9 fc 70 ab 01 00 02 00</code>) and immediately closed/locked the session (which is why <code className="text-amber-300">0x02</code> right after <code className="text-amber-300">0x01</code> got no reply!).
+                Look at the 44-byte response to <code className="text-cyan-300">0x00</code> in your screenshot: <code className="text-emerald-300">ASCII: &quot;.0.00.00000000......................&quot;</code>! Because you ran Factory Reset on the PC Flash Tool, your XIM4 currently has <b>0 game profiles stored in flash</b> (<code className="text-amber-300">0.00.00000000</code> and 22 zero bytes). That is why your keyboard &amp; mouse have no translator loaded yet, AND why 8-byte commands like <code className="text-amber-300">0x02</code>, <code className="text-amber-300">0x03</code>, and <code className="text-amber-300">0x04</code> trigger an immediate firmware length/slot assert (Solid White LED), whereas <code className="text-cyan-300">0x00</code> (44B response) and <code className="text-cyan-300">0x01</code> (8B ACK) both succeed cleanly!
               </div>
 
-              <div className="p-2.5 bg-black/40 rounded-lg border border-amber-500/30">
-                <span className="text-amber-400 font-bold block">
-                  2. What We Just Updated:
+              <div className="p-2.5 bg-black/40 rounded-lg border border-purple-500/30">
+                <span className="text-purple-300 font-bold block">
+                  2. How to Load a Profile via Your PC XIM4 Flash Manager (`Backup` / `Restore`):
                 </span>
                 <ul className="list-disc pl-4 mt-1.5 space-y-1 text-slate-200">
                   <li>
-                    <b>Removed line truncation on <code className="text-emerald-300">[RX &lt;- XIM4]</code>:</b> All <b>44 bytes</b> of the <code className="text-cyan-300">0x00</code> response (plus ASCII text decode) now wrap across multiple lines so nothing is cut off by <code className="text-slate-400">...</code>!
+                    On your PC, open your <b>XIM4 Flash Tool</b> (with XIM4 in Solid Blue programming mode) and click <b>Backup</b> to save a base backup file to your PC.
                   </li>
                   <li>
-                    <b>Removed <code className="text-amber-300">0x01</code> from the probe &amp; connection flow:</b> Tapping <b>&quot;Read 0x00 (44B Info)&quot;</b> or <b>&quot;3. Safe Step Probe (No 0x01)&quot;</b> now opens the session with <code className="text-cyan-300">0x00</code> and scans <code className="text-cyan-300">0x03..0x10</code> without triggering <code className="text-amber-300">0x01</code>!
+                    Click <b>&quot;1. Upload PC Backup File&quot;</b> in the purple box below and select that file—our app will inspect its exact byte size, header, and CRC-32, inject <b>{profile.game}</b> into that container, and let you download the <b>Patched Restore File</b> to upload via <b>Restore</b> on your PC!
                   </li>
                 </ul>
               </div>
