@@ -57,6 +57,17 @@ export const FlashHardwareModal: React.FC<Props> = ({
   const [isProbing, setIsProbing] = useState<boolean>(false);
   const [customBleUuid, setCustomBleUuid] = useState<string>('');
   const [customUuidSaved, setCustomUuidSaved] = useState<string | null>(null);
+  const [pcBackupInfo, setPcBackupInfo] = useState<{
+    originalFileName: string;
+    originalBytes: Uint8Array;
+    patchedBytes: Uint8Array;
+    fileSize: number;
+    headerHex: string;
+    headerAscii: string;
+    crcSchemeDetected: string;
+    detectedStrings: string[];
+    patchSummary: string;
+  } | null>(null);
 
   useEffect(() => {
     if (isOpen) {
@@ -193,18 +204,6 @@ export const FlashHardwareModal: React.FC<Props> = ({
       setStatus('error');
     }
   };
-
-  const [pcBackupInfo, setPcBackupInfo] = useState<{
-    originalFileName: string;
-    originalBytes: Uint8Array;
-    patchedBytes: Uint8Array;
-    fileSize: number;
-    headerHex: string;
-    headerAscii: string;
-    crcSchemeDetected: string;
-    detectedStrings: string[];
-    patchSummary: string;
-  } | null>(null);
 
   const handleUploadPcBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
