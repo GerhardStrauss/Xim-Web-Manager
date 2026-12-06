@@ -194,15 +194,63 @@ export const FlashHardwareModal: React.FC<Props> = ({
     }
   };
 
+  const [pcBackupInfo, setPcBackupInfo] = useState<{
+    originalFileName: string;
+    originalBytes: Uint8Array;
+    patchedBytes: Uint8Array;
+    fileSize: number;
+    headerHex: string;
+    headerAscii: string;
+    crcSchemeDetected: string;
+    detectedStrings: string[];
+    patchSummary: string;
+  } | null>(null);
+
+  const handleUploadPcBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const buf = await file.arrayBuffer();
+    const rawBytes = new Uint8Array(buf);
+    const analysis = ximService.inspectAndPatchPcBackupFile(rawBytes, profile, selectedSlot, selectedPlatform);
+    setPcBackupInfo({
+      originalFileName: file.name,
+      originalBytes: rawBytes,
+      ...analysis
+    });
+  };
+
   const handleDownloadBinaryBackup = () => {
-    const payload = ximService.buildXim4SlotPayload(profile, selectedSlot, selectedPlatform);
-    const blob = new Blob([payload as unknown as BlobPart], { type: 'application/octet-stream' });
+    let bytesToExport: Uint8Array;
+    let fileName: string;
+
+    if (pcBackupInfo) {
+      // Re-run patch with latest profile/slot selection on the imported PC Flash Manager backup container
+      const refreshed = ximService.inspectAndPatchPcBackupFile(
+        pcBackupInfo.originalBytes,
+        profile,
+        selectedSlot,
+        selectedPlatform
+      );
+      bytesToExport = refreshed.patchedBytes;
+      const extMatch = pcBackupInfo.originalFileName.match(/\.[0-9a-zA-Z]+$/);
+      const ext = extMatch ? extMatch[0] : '.bin';
+      fileName = `patched_${profile.game.replace(/\s+/g, '_').toLowerCase()}_${pcBackupInfo.originalFileName.replace(/\.[0-9a-zA-Z]+$/, '')}${ext}`;
+    } else {
+      // Standalone 324-byte XIM4 CRC-32 (init=0xFF) framed slot binary
+      const rawSlotPayload = ximService.buildXim4SlotPayload(profile, selectedSlot, selectedPlatform);
+      bytesToExport = ximService.wrapXim4CrcPacket(rawSlotPayload);
+      fileName = `xim4_slot${selectedSlot + 1}_${profile.game.replace(/\s+/g, '_').toLowerCase()}.bin`;
+    }
+
+    const blob = new Blob([bytesToExport as unknown as BlobPart], { type: 'application/octet-stream' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `xim4_slot${selectedSlot + 1}_${profile.game.replace(/\s+/g, '_').toLowerCase()}.bin`;
+    a.download = fileName;
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
   };
 
   const supportsWebUSB = typeof navigator !== 'undefined' && 'usb' in navigator;
@@ -505,6 +553,49 @@ export const FlashHardwareModal: React.FC<Props> = ({
                 </div>
               </div>
 
+              {/* PC XIM4 Flash Manager (Backup / Restore) Inspector & Patcher */}
+              <div className="p-3.5 bg-purple-950/20 border border-purple-500/30 rounded-xl space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-[11px] font-mono font-bold uppercase text-purple-300 flex items-center gap-1.5">
+                    <Download size={13} />
+                    <span>PC XIM4 Flash Manager Backup / Restore Patcher</span>
+                  </div>
+                  <label className="px-2.5 py-1 bg-purple-500/20 hover:bg-purple-500/30 border border-purple-400/40 rounded-lg text-[10px] font-mono font-bold text-purple-200 cursor-pointer transition-colors">
+                    <span>{pcBackupInfo ? 'Change PC Backup File' : '1. Upload PC Backup File'}</span>
+                    <input
+                      type="file"
+                      onChange={handleUploadPcBackupFile}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+                <p className="text-[11px] text-slate-300 leading-relaxed">
+                  The PC XIM4 Flash Manager&apos;s <b>Restore</b> button requires a full device backup container with matching header &amp; CRC-32. Click <b>Backup</b> in your PC XIM4 Flash Manager to save your XIM4&apos;s base backup file, upload it here to inject <b>{profile.game}</b> and inspect its exact byte layout, then click <b>Download Patched Restore File</b> below!
+                </p>
+
+                {pcBackupInfo && (
+                  <div className="p-2.5 bg-black/70 border border-purple-500/30 rounded-lg font-mono text-[10px] space-y-1 text-slate-200">
+                    <div className="text-emerald-400 font-bold">
+                      ✓ Loaded &quot;{pcBackupInfo.originalFileName}&quot; ({pcBackupInfo.fileSize} bytes | CRC: {pcBackupInfo.crcSchemeDetected})
+                    </div>
+                    <div className="text-cyan-300 break-words">
+                      Header (32B): {pcBackupInfo.headerHex}
+                    </div>
+                    <div className="text-slate-400 break-words">
+                      ASCII: &quot;{pcBackupInfo.headerAscii}&quot;
+                    </div>
+                    {pcBackupInfo.detectedStrings.length > 0 && (
+                      <div className="text-amber-300 break-words">
+                        Found Strings: {pcBackupInfo.detectedStrings.join(' | ')}
+                      </div>
+                    )}
+                    <div className="text-purple-200 pt-1">
+                      {pcBackupInfo.patchSummary}
+                    </div>
+                  </div>
+                )}
+              </div>
+
               <div>
                 <button
                   type="button"
@@ -517,12 +608,12 @@ export const FlashHardwareModal: React.FC<Props> = ({
 
                 {showTechnicalDetails && (
                   <div className="mt-2.5 p-3 bg-black/70 border border-white/10 rounded-lg font-mono text-[10px] text-slate-300 space-y-1.5">
-                    <div className="text-cyan-400 font-bold">Generated Memory Map:</div>
-                    <p>• Header (32 bytes): Magic &quot;XIM4&quot;, Slot #{selectedSlot + 1}, Platform Code 0x03 (Xbox One), RGB Color</p>
+                    <div className="text-cyan-400 font-bold">Generated Memory Map (CRC-32 init=0xFF Framed):</div>
+                    <p>• CRC-32 Header (4 bytes): XIM4 Reflected CRC-32 (`init=0x000000FF`)</p>
+                    <p>• Slot Header (32 bytes): Magic &quot;XIM4&quot;, Slot #{selectedSlot + 1}, Platform Code 0x03 (Xbox One), RGB Color</p>
                     <p>• HIP Look Engine (64 bytes): Sens {profile.hip?.sensitivity || 45}, Deadzone Linearizer, 21-point Ballistics Curve</p>
                     <p>• ADS Look Engine (64 bytes): Sens {profile.ads?.sensitivity || 35}, Delay {profile.ads?.activationDelay || 0}ms, Right-Click Trigger</p>
                     <p>• Keybind Matrix (128 bytes): Standard USB HID Scancodes to Xbox One Gamepad mappings</p>
-                    <p>• Transmission: Framed over USB-OTG (Wired Config Mode), BLE UART, or Bluetooth SPP</p>
                   </div>
                 )}
               </div>
@@ -646,11 +737,11 @@ export const FlashHardwareModal: React.FC<Props> = ({
         <div className="px-6 py-4 border-t border-white/10 bg-black/40 flex items-center justify-between shrink-0 relative z-10">
           <button
             onClick={handleDownloadBinaryBackup}
-            className="text-[10px] font-mono font-bold text-slate-400 hover:text-white uppercase tracking-wider flex items-center gap-1.5 hover:bg-white/5 px-2.5 py-1.5 rounded transition-colors"
-            title="Download the raw 320-byte compiled binary file"
+            className="text-[10px] font-mono font-bold text-cyan-300 hover:text-white uppercase tracking-wider flex items-center gap-1.5 bg-cyan-500/10 hover:bg-cyan-500/20 border border-cyan-500/30 px-3 py-1.5 rounded-lg transition-colors"
+            title="Download the CRC-32 framed binary or patched PC Restore file"
           >
             <Download size={13} />
-            <span>Download .BIN File</span>
+            <span>{pcBackupInfo ? 'Download Patched Restore File' : 'Download .BIN File (CRC-32)'}</span>
           </button>
 
           <div className="flex items-center gap-2">

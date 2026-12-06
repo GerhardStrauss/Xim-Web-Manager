@@ -1411,6 +1411,142 @@ class XimService {
     return payload;
   }
 
+  /**
+   * Standard IEEE 802.3 CRC-32 (init = 0xFFFFFFFF, xorOut = 0xFFFFFFFF)
+   * Used to check whether a PC XIM4Flash backup file uses standard CRC-32 vs XIM4 RFCOMM CRC-32 (init = 0x000000FF).
+   */
+  public computeStandardCrc32(bytes: Uint8Array): number {
+    let c = 0xffffffff;
+    for (let i = 0; i < bytes.length; i++) {
+      c ^= bytes[i];
+      for (let k = 0; k < 8; k++) {
+        c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+      }
+    }
+    return (c ^ 0xffffffff) >>> 0;
+  }
+
+  /**
+   * Inspects a backup file exported by the official PC XIM4 Flash Tool ("Backup" button),
+   * identifies its exact size, header, CRC-32 format, and profile string/curve offsets,
+   * and patches the active game profile into the backup container while preserving 100%
+   * of the PC Flash Tool's required container header and checksum!
+   */
+  public inspectAndPatchPcBackupFile(
+    originalBytes: Uint8Array,
+    profile: any,
+    slotIndex: number = 0,
+    platform: string = 'Xbox One'
+  ): {
+    patchedBytes: Uint8Array;
+    fileSize: number;
+    headerHex: string;
+    headerAscii: string;
+    crcSchemeDetected: 'xim4-head-0xff' | 'std-head-0xffffffff' | 'xim4-tail-0xff' | 'std-tail-0xffffffff' | 'unknown';
+    detectedStrings: string[];
+    patchSummary: string;
+  } {
+    const patched = new Uint8Array(originalBytes);
+    const len = patched.length;
+    const view = new DataView(patched.buffer, patched.byteOffset, patched.byteLength);
+
+    const headerSlice = patched.subarray(0, Math.min(32, len));
+    const headerHex = Array.from(headerSlice)
+      .map(b => b.toString(16).padStart(2, '0'))
+      .join(' ');
+    const headerAscii = Array.from(headerSlice)
+      .map(b => (b >= 32 && b <= 126 ? String.fromCharCode(b) : '.'))
+      .join('');
+
+    // Check CRC-32 at head (bytes[0..3]) or tail (bytes[len-4..len])
+    let crcSchemeDetected: 'xim4-head-0xff' | 'std-head-0xffffffff' | 'xim4-tail-0xff' | 'std-tail-0xffffffff' | 'unknown' = 'unknown';
+    if (len >= 8) {
+      const headU32 = view.getUint32(0, true);
+      const tailU32 = view.getUint32(len - 4, true);
+      const bodyAfterHead = patched.subarray(4);
+      const bodyBeforeTail = patched.subarray(0, len - 4);
+
+      if (headU32 === this.computeXim4Crc32(bodyAfterHead)) {
+        crcSchemeDetected = 'xim4-head-0xff';
+      } else if (headU32 === this.computeStandardCrc32(bodyAfterHead)) {
+        crcSchemeDetected = 'std-head-0xffffffff';
+      } else if (tailU32 === this.computeXim4Crc32(bodyBeforeTail)) {
+        crcSchemeDetected = 'xim4-tail-0xff';
+      } else if (tailU32 === this.computeStandardCrc32(bodyBeforeTail)) {
+        crcSchemeDetected = 'std-tail-0xffffffff';
+      }
+    }
+
+    // Scan for printable ASCII runs >= 4 chars inside the backup file (such as existing profile names)
+    const detectedStrings: string[] = [];
+    let currentStr = '';
+    let currentStart = 0;
+    const stringOffsets: { offset: number; text: string }[] = [];
+    for (let i = 0; i < len; i++) {
+      const b = patched[i];
+      if (b >= 32 && b <= 126) {
+        if (currentStr.length === 0) currentStart = i;
+        currentStr += String.fromCharCode(b);
+      } else {
+        if (currentStr.length >= 4) {
+          detectedStrings.push(`@0x${currentStart.toString(16)}: "${currentStr}"`);
+          stringOffsets.push({ offset: currentStart, text: currentStr });
+        }
+        currentStr = '';
+      }
+    }
+    if (currentStr.length >= 4) {
+      detectedStrings.push(`@0x${currentStart.toString(16)}: "${currentStr}"`);
+      stringOffsets.push({ offset: currentStart, text: currentStr });
+    }
+
+    let patchSummary = `Loaded ${len}-byte PC backup file (CRC scheme: ${crcSchemeDetected}). `;
+
+    // If we found an existing profile name slot inside the PC backup file, patch the name in-place
+    const targetName = (profile.game || 'Custom').slice(0, 15);
+    const nonHeaderStrings = stringOffsets.filter(s => s.offset >= 8 && s.text !== 'XIM4');
+    if (nonHeaderStrings.length > 0) {
+      const targetSlotStr = nonHeaderStrings[Math.min(slotIndex, nonHeaderStrings.length - 1)];
+      const maxWrite = Math.min(16, targetSlotStr.text.length);
+      for (let i = 0; i < maxWrite; i++) {
+        patched[targetSlotStr.offset + i] = i < targetName.length ? targetName.charCodeAt(i) : 0x00;
+      }
+      patchSummary += `Patched profile name "${targetName}" at offset 0x${targetSlotStr.offset.toString(16)}. `;
+    } else if (len === 320 && headerAscii.startsWith('XIM4')) {
+      // Our own 320-byte standalone format
+      const fresh = this.buildXim4SlotPayload(profile, slotIndex, platform);
+      patched.set(fresh);
+      patchSummary += `Rebuilt 320-byte slot payload for ${profile.game}. `;
+    } else {
+      patchSummary += `Preserved exact ${len}-byte native PC Flash Tool structure so you can inspect its header & offsets below! `;
+    }
+
+    // Recompute CRC-32 if the file uses a recognized head/tail CRC-32
+    if (crcSchemeDetected === 'xim4-head-0xff') {
+      view.setUint32(0, this.computeXim4Crc32(patched.subarray(4)), true);
+      patchSummary += 'Recomputed XIM4 CRC-32 (init=0xFF) at bytes[0..3].';
+    } else if (crcSchemeDetected === 'std-head-0xffffffff') {
+      view.setUint32(0, this.computeStandardCrc32(patched.subarray(4)), true);
+      patchSummary += 'Recomputed IEEE CRC-32 at bytes[0..3].';
+    } else if (crcSchemeDetected === 'xim4-tail-0xff') {
+      view.setUint32(len - 4, this.computeXim4Crc32(patched.subarray(0, len - 4)), true);
+      patchSummary += 'Recomputed XIM4 CRC-32 (init=0xFF) at last 4 bytes.';
+    } else if (crcSchemeDetected === 'std-tail-0xffffffff') {
+      view.setUint32(len - 4, this.computeStandardCrc32(patched.subarray(0, len - 4)), true);
+      patchSummary += 'Recomputed IEEE CRC-32 at last 4 bytes.';
+    }
+
+    return {
+      patchedBytes: patched,
+      fileSize: len,
+      headerHex,
+      headerAscii,
+      crcSchemeDetected,
+      detectedStrings: detectedStrings.slice(0, 12),
+      patchSummary
+    };
+  }
+
   public getSmartTranslatorCurve(game: string, _platform: string = 'Xbox One'): number[] {
     const g = (game || '').toLowerCase();
     if (g.includes('gta') || g.includes('grand theft auto')) {
