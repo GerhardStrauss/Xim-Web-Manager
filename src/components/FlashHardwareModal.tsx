@@ -134,7 +134,7 @@ export const FlashHardwareModal: React.FC<Props> = ({
 
   const handleProbeProtocol = async () => {
     setIsProbing(true);
-    setTestLedFeedback('Running safe step-by-step CRC-32 opcode scan (stops automatically if any opcode halts XIM4)...');
+    setTestLedFeedback('Running safe CRC-32 opcode scan (opens with 0x00, skips 0x01 lock command, and uses 0x00 liveness pings)...');
     try {
       const res = await ximService.probeXim4Protocol();
       const updatedDiag = ximService.getDiagnostics();
@@ -144,13 +144,21 @@ export const FlashHardwareModal: React.FC<Props> = ({
       const newRx = res.rxPacketsAfter - res.rxPacketsBefore;
       const ackInfo =
         res.ackedCommands.length > 0
-          ? `ACK/DATA received for opcodes: ${res.ackedCommands.join(', ')}!`
-          : `NACK(0xFF) on: ${res.nackedCommands.join(', ') || 'none'}`;
+          ? `ACK/DATA: ${res.ackedCommands.join(', ')}`
+          : 'No ACKs';
+      const nackInfo =
+        res.nackedCommands.length > 0
+          ? ` | NACK(0xFF): ${res.nackedCommands.join(', ')}`
+          : '';
+      const silentInfo =
+        res.silentCommands && res.silentCommands.length > 0
+          ? ` | Silent (Alive): ${res.silentCommands.join(', ')}`
+          : '';
       const haltInfo = res.haltedOnCommand
-        ? ` (Stopped at ${res.haltedOnCommand} — no RX reply within 280ms)`
-        : '';
+        ? ` | Halted at ${res.haltedOnCommand}`
+        : ' | XIM4 stayed alive through entire scan!';
       setTestLedFeedback(
-        `Probe sent ${res.framesSent} CRC-32 packets (${res.txBytesConfirmed}B confirmed). Received ${newRx} XIM4 responses! ${ackInfo}${haltInfo}`
+        `Probe sent ${res.framesSent} packets (${res.txBytesConfirmed}B). Received ${newRx} XIM4 responses! ${ackInfo}${nackInfo}${silentInfo}${haltInfo}`
       );
     } catch (e: any) {
       setTestLedFeedback(`Probe error: ${e?.message || 'Failed to probe hardware'}`);
@@ -306,7 +314,7 @@ export const FlashHardwareModal: React.FC<Props> = ({
                 onClick={handleTestLedPing}
                 className="px-3 py-2 bg-white/10 hover:bg-white/20 text-white rounded-lg text-[10px] font-mono uppercase font-bold transition-colors"
               >
-                2. Test LED Pulse
+                2. Test Slot Sync
               </button>
 
               <button
@@ -316,23 +324,31 @@ export const FlashHardwareModal: React.FC<Props> = ({
                 className="px-3 py-2 bg-purple-500/20 border border-purple-400/40 text-purple-200 hover:bg-purple-500/30 rounded-lg text-[10px] font-mono uppercase font-bold transition-colors flex items-center gap-1.5"
               >
                 <Terminal size={13} />
-                <span>{isProbing ? 'Probing...' : '3. Safe Step Probe'}</span>
+                <span>{isProbing ? 'Probing...' : '3. Safe Step Probe (No 0x01)'}</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => handleTestSingleOpcode(0x00)}
-                className="px-2.5 py-2 bg-amber-500/15 border border-amber-500/40 text-amber-300 hover:bg-amber-500/25 rounded-lg text-[10px] font-mono uppercase font-bold transition-colors"
+                className="px-2.5 py-2 bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/30 rounded-lg text-[10px] font-mono uppercase font-bold transition-colors"
               >
-                Test 0x00
+                Read 0x00 (44B Info)
               </button>
 
               <button
                 type="button"
-                onClick={() => handleTestSingleOpcode(0x01)}
+                onClick={() => handleTestSingleOpcode(0x04)}
                 className="px-2.5 py-2 bg-amber-500/15 border border-amber-500/40 text-amber-300 hover:bg-amber-500/25 rounded-lg text-[10px] font-mono uppercase font-bold transition-colors"
               >
-                Test 0x01
+                Test 0x04
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleTestSingleOpcode(0x06)}
+                className="px-2.5 py-2 bg-amber-500/15 border border-amber-500/40 text-amber-300 hover:bg-amber-500/25 rounded-lg text-[10px] font-mono uppercase font-bold transition-colors"
+              >
+                Test 0x06
               </button>
 
               {supportsWebUSB && onConnectWebUSB && (
@@ -365,16 +381,16 @@ export const FlashHardwareModal: React.FC<Props> = ({
             </div>
 
             {testLedFeedback && (
-              <div className="text-[10px] bg-black/50 p-2.5 rounded border border-cyan-500/30 text-cyan-300 leading-relaxed">
+              <div className="text-[10px] bg-black/50 p-2.5 rounded border border-cyan-500/30 text-cyan-300 leading-relaxed break-words">
                 {testLedFeedback}
               </div>
             )}
 
-            {/* Live Two-Way Hex Stream (TX & RX) */}
+            {/* Live Two-Way Hex Stream (TX & RX) — Wrapped so 44B+ responses never get cut off */}
             {(txStream.length > 0 || rxStream.length > 0) && (
-              <div className="text-[10px] bg-black/80 p-2.5 rounded-lg border border-white/10 space-y-1.5 max-h-44 overflow-y-auto custom-scrollbar">
+              <div className="text-[10px] bg-black/80 p-2.5 rounded-lg border border-white/10 space-y-2 max-h-60 overflow-y-auto custom-scrollbar">
                 <div className="font-bold uppercase text-slate-300 flex items-center justify-between">
-                  <span>Live Bluetooth SPP / USB Hex Traffic (Persistent):</span>
+                  <span>Live Bluetooth SPP / USB Hex Traffic (Full Wrapped Payload):</span>
                   <button
                     type="button"
                     onClick={() => {
@@ -388,10 +404,10 @@ export const FlashHardwareModal: React.FC<Props> = ({
                   </button>
                 </div>
                 {txStream.map((line, idx) => (
-                  <div key={`tx-${idx}`} className="text-cyan-300/90 truncate">{line}</div>
+                  <div key={`tx-${idx}`} className="text-cyan-300/90 break-words whitespace-pre-wrap leading-relaxed">{line}</div>
                 ))}
                 {rxStream.map((line, idx) => (
-                  <div key={`rx-${idx}`} className="text-emerald-400 font-bold truncate">{line}</div>
+                  <div key={`rx-${idx}`} className="text-emerald-400 font-bold break-words whitespace-pre-wrap leading-relaxed bg-emerald-950/30 p-1.5 rounded border border-emerald-500/20">{line}</div>
                 ))}
               </div>
             )}
@@ -401,29 +417,26 @@ export const FlashHardwareModal: React.FC<Props> = ({
           <div className="bg-cyan-950/30 border border-cyan-500/30 rounded-xl p-4 space-y-3">
             <div className="flex items-center gap-2 text-cyan-400 font-mono text-xs font-bold uppercase tracking-wider">
               <Info size={16} className="shrink-0" />
-              <span>What the Yellow Flashes + Solid White LED Proved (And What We Just Fixed)</span>
+              <span>What Your Safe Step Probe Screenshot Just Discovered!</span>
             </div>
             <div className="text-[11px] text-slate-300 leading-relaxed font-sans space-y-2.5">
               <div className="p-2.5 bg-black/40 rounded-lg border border-emerald-500/30">
                 <span className="text-emerald-400 font-bold block">
-                  1. HUGE BREAKTHROUGH: Yellow Flashes Prove Your XIM4 Accepted Our CRC-32 (`init=0x000000FF`) Header!
+                  1. Opcode 0x00 Returned a 44-Byte ACK (`status:0x00, len:44B`) &amp; Opcode 0x01 Closed/Locked the Session!
                 </span>
-                Previously, your XIM4 rejected every packet at the CRC check without moving its LED at all. With the new 4-byte <code className="text-cyan-300">computeXim4Crc32</code> header, your XIM4 <b>accepted</b> the connection commands (<code className="text-cyan-300">0x00</code> &amp; <code className="text-cyan-300">0x01</code>), <b>flashed yellow</b> (XIM4 Manager command acknowledgement!), sent back <b>2 RX packets</b> (<code className="text-emerald-300">2 packets received</code>), and then froze on <b>Solid White LED</b> (which means a firmware buffer/parameter assert on <code className="text-amber-300">0x00</code>/<code className="text-amber-300">0x01</code> or <code className="text-amber-300">bytes[6..7]</code>). We just removed the auto-packets on connect so connecting keeps your XIM4 breathing normally, persisted all <code className="text-emerald-300">[RX &lt;- XIM4]</code> packets so none are hidden, and fixed <code className="text-cyan-300">bytes[6..7]</code> length fields!
+                In your screenshot, <code className="text-cyan-300">0x00</code> (<code className="text-cyan-300">0e f9 fa 21 00 00 00 00</code>) returned a <b>44-byte XIM4 data packet</b> (<code className="text-emerald-300">2a ab 3e a5 00 00 01 00 ...</code>)! Then <code className="text-amber-300">0x01</code> returned an 8-byte ACK (<code className="text-emerald-300">e9 fc 70 ab 01 00 02 00</code>) and immediately closed/locked the session (which is why <code className="text-amber-300">0x02</code> right after <code className="text-amber-300">0x01</code> got no reply!).
               </div>
 
               <div className="p-2.5 bg-black/40 rounded-lg border border-amber-500/30">
                 <span className="text-amber-400 font-bold block">
-                  2. How to Recover From Solid White LED &amp; Test Cleanly:
+                  2. What We Just Updated:
                 </span>
                 <ul className="list-disc pl-4 mt-1.5 space-y-1 text-slate-200">
                   <li>
-                    <b>Unplug &amp; Re-plug XIM4 USB cable once</b> to clear the Solid White LED so it boots with the 4 green flashes and normal breathing light.
+                    <b>Removed line truncation on <code className="text-emerald-300">[RX &lt;- XIM4]</code>:</b> All <b>44 bytes</b> of the <code className="text-cyan-300">0x00</code> response (plus ASCII text decode) now wrap across multiple lines so nothing is cut off by <code className="text-slate-400">...</code>!
                   </li>
                   <li>
-                    <b>Connect via the updated APK:</b> It will now connect silently in Passive Listen mode (<b>no Solid White LED on connect!</b>).
-                  </li>
-                  <li>
-                    <b>Open this modal and tap &quot;3. Safe Step Probe&quot;</b> (or <b>Test 0x00</b> / <b>Test 0x01</b>): Every <code className="text-emerald-300">[RX &lt;- XIM4]</code> response packet is now permanently saved and decoded in the green log above!
+                    <b>Removed <code className="text-amber-300">0x01</code> from the probe &amp; connection flow:</b> Tapping <b>&quot;Read 0x00 (44B Info)&quot;</b> or <b>&quot;3. Safe Step Probe (No 0x01)&quot;</b> now opens the session with <code className="text-cyan-300">0x00</code> and scans <code className="text-cyan-300">0x03..0x10</code> without triggering <code className="text-amber-300">0x01</code>!
                   </li>
                 </ul>
               </div>

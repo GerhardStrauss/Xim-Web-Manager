@@ -199,7 +199,7 @@ class XimService {
   }
 
   /**
-   * Decodes an incoming 8+ byte XIM4 RFCOMM packet ([crc0..3, cmd, status, seqLo, seqHi, ...])
+   * Decodes an incoming 8+ byte XIM4 RFCOMM packet ([crc0..3, cmd, status, seqLo, seqHi, ...payload])
    */
   public decodeXim4RxPacket(bytes: Uint8Array): {
     crcValid: boolean;
@@ -207,6 +207,8 @@ class XimService {
     status: number;
     seq: number;
     isAck: boolean;
+    payloadHex: string;
+    payloadAscii: string;
     summary: string;
   } | null {
     if (!bytes || bytes.length < 8) return null;
@@ -225,14 +227,26 @@ class XimService {
         : status === 0x00
         ? 'ACK(0x00)!'
         : `DATA(0x${status.toString(16).padStart(2, '0')})!`;
-    const extraBytes = bytes.length > 8 ? ` +${bytes.length - 8}B` : '';
+    const payloadBytes = bytes.length > 8 ? bytes.subarray(8) : new Uint8Array(0);
+    const payloadHex = Array.from(payloadBytes)
+      .map(b => b.toString(16).padStart(2, '0'))
+      .join(' ');
+    const payloadAscii = Array.from(payloadBytes)
+      .map(b => (b >= 32 && b <= 126 ? String.fromCharCode(b) : '.'))
+      .join('');
+    const extraInfo =
+      bytes.length > 8
+        ? ` | +${bytes.length - 8}B PAYLOAD (ASCII:"${payloadAscii}")`
+        : '';
     return {
       crcValid,
       cmd,
       status,
       seq,
       isAck,
-      summary: `[${crcValid ? 'CRC:OK' : 'CRC:DIFF'} | CMD:${cmdHex} | ${statusLabel} | #${seq}${extraBytes}]`
+      payloadHex,
+      payloadAscii,
+      summary: `[${crcValid ? 'CRC:OK' : 'CRC:DIFF'} | CMD:${cmdHex} | ${statusLabel} | #${seq} | ${bytes.length}B${extraInfo}]`
     };
   }
 
@@ -240,27 +254,26 @@ class XimService {
     if (!bytes || bytes.length === 0) return;
     const count = confirmedCount !== undefined ? confirmedCount : bytes.length;
     const hex = Array.from(bytes)
-      .slice(0, 32)
       .map(b => b.toString(16).padStart(2, '0'))
       .join(' ');
     this.transportDiagnostics.txPacketsSent = (this.transportDiagnostics.txPacketsSent || 0) + 1;
     this.transportDiagnostics.txBytesConfirmed = (this.transportDiagnostics.txBytesConfirmed || 0) + count;
     this.transportDiagnostics.lastTxHex = hex;
-    this.txHistory = [...this.txHistory.slice(-19), `[TX -> XIM4 (${count}B)] ${hex}`];
+    this.txHistory = [...this.txHistory.slice(-24), `[TX -> XIM4 (${count}B)] ${hex}`];
     this.txListeners.forEach(cb => cb(hex, count));
   }
 
   private recordRxBytes(bytes: Uint8Array) {
     if (!bytes || bytes.length === 0) return;
+    // Never truncate RX bytes — 0x00 returns 44 bytes (and config dumps can be 300+ bytes)
     const rawHex = Array.from(bytes)
-      .slice(0, 32)
       .map(b => b.toString(16).padStart(2, '0'))
       .join(' ');
     const decoded = this.decodeXim4RxPacket(bytes);
     const annotatedHex = decoded ? `${rawHex} ${decoded.summary}` : rawHex;
     this.transportDiagnostics.rxPacketsReceived += 1;
     this.transportDiagnostics.lastRxHex = annotatedHex;
-    this.rxHistory = [...this.rxHistory.slice(-29), `[RX <- XIM4] ${annotatedHex}`];
+    this.rxHistory = [...this.rxHistory.slice(-29), `[RX <- XIM4 (${bytes.length}B)] ${annotatedHex}`];
     this.rxListeners.forEach(cb => cb(annotatedHex, bytes));
   }
 
@@ -1141,10 +1154,14 @@ class XimService {
 
   async syncProfileToHardware(_profile: any, slotIndex: number = 0): Promise<boolean> {
     const slot = slotIndex & 0x0f;
-    // CRITICAL: bytes[6..7] in the 8-byte XIM4 header is a 16-bit Little-Endian length/parameter field.
-    // Previously, sending [0x08, r, g, b] placed Green and Blue into bytes[6..7] (e.g. 0xD4B6 = 54,454 bytes),
-    // which passed the CRC-32 check, flashed yellow, and triggered a Solid White LED buffer-length assert!
-    // We now strictly keep bytes[6..7] = 0x0000 in 8-byte command headers.
+    // Open session with 0x00 first (returns 44B device info, status 0x00) if not already opened
+    if (this.transportDiagnostics.rxPacketsReceived === 0) {
+      const helloCmd = this.wrapXim4CrcPacket(new Uint8Array([0x00, 0x00, 0x00, 0x00]));
+      await this.sendRawHardwarePacket(helloCmd);
+      await new Promise(res => setTimeout(res, 220));
+    }
+
+    // Send 8-byte Slot Select with bytes[6..7] = 0x0000
     const slotCmd = this.wrapXim4CrcPacket(new Uint8Array([0x04, slot, 0x00, 0x00]));
     const res1 = await this.sendRawHardwarePacket(slotCmd);
     await new Promise(res => setTimeout(res, 250));
@@ -1152,11 +1169,12 @@ class XimService {
   }
 
   /**
-   * Safe step-by-step XIM4 CRC-32 opcode scanner:
-   * Every test packet is strictly 8 bytes with bytes[6..7] = 0x0000 so it never triggers
-   * a payload-length buffer assertion on the XIM4 firmware.
-   * Sends one command at a time, waits 320ms for the XIM4 RX response, and stops immediately
-   * if any opcode does not receive an RX reply.
+   * Safe step-by-step XIM4 CRC-32 opcode scanner (Skips 0x01!):
+   * - Sends 0x00 first (which returns the 44-byte XIM4 info & config header).
+   * - Skips 0x01 (because 0x01 returns an 8-byte ACK and closes/locks the session into Solid White LED mode).
+   * - Tests 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0C, 0x10.
+   * - If any opcode returns 0 bytes within 300ms, sends a 0x00 liveness ping to verify whether XIM4 is still alive
+   *   (so a silent opcode doesn't stop the rest of the scan!).
    */
   public async probeXim4Protocol(): Promise<{
     framesSent: number;
@@ -1165,6 +1183,7 @@ class XimService {
     rxPacketsAfter: number;
     ackedCommands: string[];
     nackedCommands: string[];
+    silentCommands: string[];
     haltedOnCommand?: string;
   }> {
     const rxBefore = this.transportDiagnostics.rxPacketsReceived;
@@ -1172,9 +1191,12 @@ class XimService {
 
     const ackedCommands: string[] = [];
     const nackedCommands: string[] = [];
+    const silentCommands: string[] = [];
     let haltedOnCommand: string | undefined;
 
+    let ignorePingAck = false;
     const tempRxHandler = (_hex: string, rawBytes: Uint8Array) => {
+      if (ignorePingAck) return;
       const decoded = this.decodeXim4RxPacket(rawBytes);
       if (decoded) {
         const tag = `0x${decoded.cmd.toString(16).padStart(2, '0')}`;
@@ -1191,37 +1213,58 @@ class XimService {
     this.addRxListener(tempRxHandler);
 
     try {
-      // Strictly 8-byte packets with bytes[6..7] = 0x00, 0x00 (length = 0)
-      // Notice in our earlier test, 0x00 and 0x01 returned 2 RX packets before syncProfileToHardware sent [0x08, r, g, b]!
+      // DO NOT include 0x01 here! In our test, 0x00 returned 44B (status:0x00) and stayed alive,
+      // whereas 0x01 returned 8B (status:0x00) and immediately closed/locked the session so 0x02 got no reply!
       const candidateBodies: Uint8Array[] = [
-        new Uint8Array([0x00, 0x00, 0x00, 0x00]), // 0x00 Ping / Sync
-        new Uint8Array([0x01, 0x00, 0x00, 0x00]), // 0x01 Handshake / Version
-        new Uint8Array([0x02, 0x00, 0x00, 0x00]), // 0x02 Status / Input Query
-        new Uint8Array([0x03, 0x00, 0x00, 0x00]), // 0x03 Heartbeat
-        new Uint8Array([0x04, 0x00, 0x00, 0x00]), // 0x04 Active Slot Query
-        new Uint8Array([0x05, 0x00, 0x00, 0x00]), // 0x05 Read Global Config
-        new Uint8Array([0x06, 0x00, 0x00, 0x00]), // 0x06 Read Slot 1 Config
-        new Uint8Array([0x10, 0x00, 0x00, 0x00])  // 0x10 Firmware Info Query
+        new Uint8Array([0x00, 0x00, 0x00, 0x00]), // 0x00 Open Session / 44B Device & Config Info
+        new Uint8Array([0x03, 0x00, 0x00, 0x00]), // 0x03 Status / Heartbeat
+        new Uint8Array([0x04, 0x00, 0x00, 0x00]), // 0x04 Active Slot Query / Select
+        new Uint8Array([0x05, 0x00, 0x00, 0x00]), // 0x05 Read Global Settings
+        new Uint8Array([0x06, 0x00, 0x00, 0x00]), // 0x06 Read Config Slot
+        new Uint8Array([0x07, 0x00, 0x00, 0x00]), // 0x07 Read / Query
+        new Uint8Array([0x08, 0x00, 0x00, 0x00]), // 0x08 LED / Config Query
+        new Uint8Array([0x09, 0x00, 0x00, 0x00]), // 0x09 Slot Query
+        new Uint8Array([0x0A, 0x00, 0x00, 0x00]), // 0x0A Flash / Config Header
+        new Uint8Array([0x10, 0x00, 0x00, 0x00]), // 0x10 Extended Info
+        new Uint8Array([0x02, 0x00, 0x00, 0x00])  // 0x02 Tested last
       ];
 
       let sentCount = 0;
       for (const body of candidateBodies) {
+        const cmdHex = `0x${body[0].toString(16).padStart(2, '0')}`;
         const rxCountBeforeFrame = this.transportDiagnostics.rxPacketsReceived;
         const crcFramedPacket = this.wrapXim4CrcPacket(body);
         const res = await this.sendRawHardwarePacket(crcFramedPacket);
         if (res.sent) sentCount++;
 
-        // Wait 320ms for XIM4 to send its response to this specific command
-        await new Promise(r => setTimeout(r, 320));
+        await new Promise(r => setTimeout(r, 300));
         const rxCountAfterFrame = this.transportDiagnostics.rxPacketsReceived;
 
         if (rxCountAfterFrame === rxCountBeforeFrame) {
-          haltedOnCommand = `0x${body[0].toString(16).padStart(2, '0')}`;
-          break;
+          if (body[0] === 0x00) {
+            haltedOnCommand = cmdHex;
+            break;
+          }
+          // Check if XIM4 is still alive using 0x00 (which always replies with 44B when alive)
+          ignorePingAck = true;
+          const rxBeforePing = this.transportDiagnostics.rxPacketsReceived;
+          const pingPacket = this.wrapXim4CrcPacket(new Uint8Array([0x00, 0x00, 0x00, 0x00]));
+          await this.sendRawHardwarePacket(pingPacket);
+          sentCount++;
+          await new Promise(r => setTimeout(r, 280));
+          ignorePingAck = false;
+
+          if (this.transportDiagnostics.rxPacketsReceived > rxBeforePing) {
+            // XIM4 is still alive! This opcode simply had no RX reply; continue scanning!
+            silentCommands.push(cmdHex);
+          } else {
+            haltedOnCommand = cmdHex;
+            break;
+          }
         }
       }
 
-      await new Promise(r => setTimeout(r, 200));
+      await new Promise(r => setTimeout(r, 150));
       const txAfter = this.transportDiagnostics.txBytesConfirmed || 0;
       return {
         framesSent: sentCount,
@@ -1230,6 +1273,7 @@ class XimService {
         rxPacketsAfter: this.transportDiagnostics.rxPacketsReceived,
         ackedCommands,
         nackedCommands,
+        silentCommands,
         haltedOnCommand
       };
     } finally {
