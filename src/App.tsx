@@ -524,18 +524,9 @@ export default function App() {
 
   const activeProfile = profiles.find(p => p.id === activeProfileId) || profiles[0];
 
-  useEffect(() => {
-    if (deviceState === 'connected' && activeProfile) {
-      const slotIdx = profiles.findIndex(p => p.id === activeProfile.id);
-      ximService.syncProfileToHardware(activeProfile, slotIdx >= 0 ? slotIdx : 0).then(synced => {
-        if (synced) {
-          setSyncFeedback(`Synced to XIM (${activeProfile.game})`);
-          const t = setTimeout(() => setSyncFeedback(null), 3000);
-          return () => clearTimeout(t);
-        }
-      });
-    }
-  }, [activeProfileId, deviceState, activeProfile?.color]);
+  // NOTE: Do NOT automatically call syncProfileToHardware on deviceState === 'connected',
+  // because sending unprompted CRC-32 command packets on connect triggers XIM4 Manager mode
+  // (yellow flashes) and can halt the XIM4 on a Solid White LED assert.
 
   const saveProfileToDb = async (profile: XimProfile) => {
     if (!user) return;
