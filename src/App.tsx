@@ -336,6 +336,14 @@ export default function App() {
   const [connectingNativeMac, setConnectingNativeMac] = useState<string | null>(null);
   const [scanErrorMessage, setScanErrorMessage] = useState<string | null>(null);
   const [syncFeedback, setSyncFeedback] = useState<string | null>(null);
+  const [flashedSlots, setFlashedSlots] = useState<Record<string, number>>(() => {
+    try {
+      const saved = localStorage.getItem('xim_flashed_slots');
+      return saved ? JSON.parse(saved) : {};
+    } catch {
+      return {};
+    }
+  });
   const [isOfflineMode, setIsOfflineMode] = useState<boolean>(() => {
     if (localStorage.getItem('xim_standalone_mode') === 'true') return true;
     const isCapacitorNative =
@@ -1085,10 +1093,12 @@ export default function App() {
             </div>
             
             <div className="flex gap-2 w-full md:w-auto overflow-x-auto pb-1 md:pb-0 [&::-webkit-scrollbar]:hidden [-ms-overflow-style:'none'] [scrollbar-width:'none'] items-center">
-              {syncFeedback && (
-                <div className="bg-cyan-500/10 border border-cyan-500/30 text-cyan-400 px-3 py-1.5 rounded-lg text-[9px] font-mono font-bold uppercase tracking-wider flex items-center gap-1.5 animate-pulse shrink-0">
-                  <Activity size={12} />
-                  <span>{syncFeedback}</span>
+              {(syncFeedback || (activeProfile && flashedSlots[activeProfile.id])) && (
+                <div className="bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 px-3 py-1.5 rounded-lg text-[9px] font-mono font-bold uppercase tracking-wider flex items-center gap-1.5 shrink-0">
+                  <Activity size={12} className="text-emerald-400" />
+                  <span>
+                    {syncFeedback || `Slot ${flashedSlots[activeProfile.id]} Flashed & Active`}
+                  </span>
                 </div>
               )}
 
@@ -1930,8 +1940,14 @@ export default function App() {
         onConnectBLE={processBluetoothConnection}
         onOpenApkModal={() => setShowAndroidApkModal(true)}
         onFlashComplete={(slotIdx) => {
+          setFlashedSlots(prev => {
+            const next = { ...prev, [activeProfile.id]: slotIdx + 1 };
+            try {
+              localStorage.setItem('xim_flashed_slots', JSON.stringify(next));
+            } catch { /* ignore */ }
+            return next;
+          });
           setSyncFeedback(`Slot ${slotIdx + 1} Flashed & Active!`);
-          setTimeout(() => setSyncFeedback(null), 4000);
         }}
       />
 

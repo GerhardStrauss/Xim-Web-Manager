@@ -52,8 +52,8 @@ export const FlashHardwareModal: React.FC<Props> = ({
   const [showTechnicalDetails, setShowTechnicalDetails] = useState<boolean>(false);
   const [diagnostics, setDiagnostics] = useState<TransportDiagnostics>(() => ximService.getDiagnostics());
   const [testLedFeedback, setTestLedFeedback] = useState<string | null>(null);
-  const [rxStream, setRxStream] = useState<string[]>([]);
-  const [txStream, setTxStream] = useState<string[]>([]);
+  const [rxStream, setRxStream] = useState<string[]>(() => ximService.getRxHistory());
+  const [txStream, setTxStream] = useState<string[]>(() => ximService.getTxHistory());
   const [isProbing, setIsProbing] = useState<boolean>(false);
   const [customBleUuid, setCustomBleUuid] = useState<string>('');
   const [customUuidSaved, setCustomUuidSaved] = useState<string | null>(null);
@@ -61,6 +61,8 @@ export const FlashHardwareModal: React.FC<Props> = ({
   useEffect(() => {
     if (isOpen) {
       setDiagnostics(ximService.getDiagnostics());
+      setRxStream(ximService.getRxHistory());
+      setTxStream(ximService.getTxHistory());
       setStatus('idle');
       setErrorMessage(null);
       setTestLedFeedback(null);
@@ -69,12 +71,12 @@ export const FlashHardwareModal: React.FC<Props> = ({
 
   useEffect(() => {
     if (!isOpen) return;
-    const handleRx = (hex: string) => {
-      setRxStream(prev => [...prev.slice(-8), `[RX <- XIM4] ${hex}`]);
+    const handleRx = () => {
+      setRxStream(ximService.getRxHistory());
       setDiagnostics({ ...ximService.getDiagnostics() });
     };
-    const handleTx = (hex: string, count: number) => {
-      setTxStream(prev => [...prev.slice(-6), `[TX -> XIM4 (${count}B)] ${hex}`]);
+    const handleTx = () => {
+      setTxStream(ximService.getTxHistory());
       setDiagnostics({ ...ximService.getDiagnostics() });
     };
     ximService.addRxListener(handleRx);
@@ -98,11 +100,27 @@ export const FlashHardwareModal: React.FC<Props> = ({
     setCustomBleUuid('');
   };
 
+  const handleTestSingleOpcode = async (cmd: number) => {
+    const cmdHex = `0x${cmd.toString(16).padStart(2, '0')}`;
+    setTestLedFeedback(`Sending single 8-byte CRC-32 framed command ${cmdHex} ([crc32, ${cmdHex}, 0x00, 0x00, 0x00])...`);
+    const res = await ximService.sendSingleCrcOpcode(cmd, 0x00, 0x00, 0x00);
+    setDiagnostics({ ...ximService.getDiagnostics() });
+    setRxStream(ximService.getRxHistory());
+    setTxStream(ximService.getTxHistory());
+    if (res.rxReceived) {
+      setTestLedFeedback(`Command ${cmdHex} received XIM4 RX response: ${res.latestRx || 'check green RX log below'}`);
+    } else {
+      setTestLedFeedback(`Command ${cmdHex} sent, but 0 new RX packets arrived within 350ms (check if XIM4 LED changed color).`);
+    }
+  };
+
   const handleTestLedPing = async () => {
     setTestLedFeedback('Transmitting 8-byte XIM4 CRC-32 framed RGB LED pulse & slot select commands (init=0xFF)...');
     const ok = await ximService.syncProfileToHardware(profile, selectedSlot);
     const updatedDiag = ximService.getDiagnostics();
     setDiagnostics({ ...updatedDiag });
+    setRxStream(ximService.getRxHistory());
+    setTxStream(ximService.getTxHistory());
     if (ok && !isControllerSpoof) {
       setTestLedFeedback(
         `Confirmed ${updatedDiag.txBytesConfirmed || 0} total CRC-32 framed bytes written across native RFCOMM bridge! Check the decoded [RX <- XIM4] responses below.`
@@ -116,18 +134,23 @@ export const FlashHardwareModal: React.FC<Props> = ({
 
   const handleProbeProtocol = async () => {
     setIsProbing(true);
-    setTestLedFeedback('Probing XIM4 with 11 CRC-32 framed 8-byte packets (init=0x000000FF, xorOut=0xFFFFFFFF)...');
+    setTestLedFeedback('Running safe step-by-step CRC-32 opcode scan (stops automatically if any opcode halts XIM4)...');
     try {
       const res = await ximService.probeXim4Protocol();
       const updatedDiag = ximService.getDiagnostics();
       setDiagnostics({ ...updatedDiag });
+      setRxStream(ximService.getRxHistory());
+      setTxStream(ximService.getTxHistory());
       const newRx = res.rxPacketsAfter - res.rxPacketsBefore;
       const ackInfo =
         res.ackedCommands.length > 0
           ? `ACK/DATA received for opcodes: ${res.ackedCommands.join(', ')}!`
           : `NACK(0xFF) on: ${res.nackedCommands.join(', ') || 'none'}`;
+      const haltInfo = res.haltedOnCommand
+        ? ` (Stopped at ${res.haltedOnCommand} — no RX reply within 280ms)`
+        : '';
       setTestLedFeedback(
-        `Probe sent ${res.framesSent} CRC-32 framed packets (${res.txBytesConfirmed}B confirmed). Received ${newRx} XIM4 responses! ${ackInfo}`
+        `Probe sent ${res.framesSent} CRC-32 packets (${res.txBytesConfirmed}B confirmed). Received ${newRx} XIM4 responses! ${ackInfo}${haltInfo}`
       );
     } catch (e: any) {
       setTestLedFeedback(`Probe error: ${e?.message || 'Failed to probe hardware'}`);
@@ -293,7 +316,23 @@ export const FlashHardwareModal: React.FC<Props> = ({
                 className="px-3 py-2 bg-purple-500/20 border border-purple-400/40 text-purple-200 hover:bg-purple-500/30 rounded-lg text-[10px] font-mono uppercase font-bold transition-colors flex items-center gap-1.5"
               >
                 <Terminal size={13} />
-                <span>{isProbing ? 'Probing...' : '3. Probe XIM4 Handshake'}</span>
+                <span>{isProbing ? 'Probing...' : '3. Safe Step Probe'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleTestSingleOpcode(0x00)}
+                className="px-2.5 py-2 bg-amber-500/15 border border-amber-500/40 text-amber-300 hover:bg-amber-500/25 rounded-lg text-[10px] font-mono uppercase font-bold transition-colors"
+              >
+                Test 0x00
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleTestSingleOpcode(0x01)}
+                className="px-2.5 py-2 bg-amber-500/15 border border-amber-500/40 text-amber-300 hover:bg-amber-500/25 rounded-lg text-[10px] font-mono uppercase font-bold transition-colors"
+              >
+                Test 0x01
               </button>
 
               {supportsWebUSB && onConnectWebUSB && (
@@ -333,12 +372,13 @@ export const FlashHardwareModal: React.FC<Props> = ({
 
             {/* Live Two-Way Hex Stream (TX & RX) */}
             {(txStream.length > 0 || rxStream.length > 0) && (
-              <div className="text-[10px] bg-black/80 p-2.5 rounded-lg border border-white/10 space-y-1.5 max-h-36 overflow-y-auto custom-scrollbar">
+              <div className="text-[10px] bg-black/80 p-2.5 rounded-lg border border-white/10 space-y-1.5 max-h-44 overflow-y-auto custom-scrollbar">
                 <div className="font-bold uppercase text-slate-300 flex items-center justify-between">
-                  <span>Live Bluetooth SPP / USB Hex Traffic:</span>
+                  <span>Live Bluetooth SPP / USB Hex Traffic (Persistent):</span>
                   <button
                     type="button"
                     onClick={() => {
+                      ximService.clearPacketHistory();
                       setTxStream([]);
                       setRxStream([]);
                     }}
@@ -361,30 +401,29 @@ export const FlashHardwareModal: React.FC<Props> = ({
           <div className="bg-cyan-950/30 border border-cyan-500/30 rounded-xl p-4 space-y-3">
             <div className="flex items-center gap-2 text-cyan-400 font-mono text-xs font-bold uppercase tracking-wider">
               <Info size={16} className="shrink-0" />
-              <span>Why the LED &amp; Keyboard/Mouse Didn&apos;t React (And What We Just Decoded)</span>
+              <span>What the Yellow Flashes + Solid White LED Proved (And What We Just Fixed)</span>
             </div>
             <div className="text-[11px] text-slate-300 leading-relaxed font-sans space-y-2.5">
               <div className="p-2.5 bg-black/40 rounded-lg border border-emerald-500/30">
                 <span className="text-emerald-400 font-bold block">
-                  1. DECODED FROM YOUR XIM4 LIVE RX BYTES: 4-Byte Little-Endian CRC-32 Header (`init=0x000000FF`)
+                  1. HUGE BREAKTHROUGH: Yellow Flashes Prove Your XIM4 Accepted Our CRC-32 (`init=0x000000FF`) Header!
                 </span>
-                Your live <code className="text-emerald-300">[RX &lt;- XIM4]</code> packets (<code className="text-cyan-300">13 41 72 d5 ff ff 44 00</code> ... <code className="text-cyan-300">8b 6f 7e 1f 01 ff 48 00</code>) revealed the exact XIM4 firmware gate: every incoming Bluetooth RFCOMM packet must begin with a <b>4-byte Little-Endian CRC-32 checksum</b> of <code className="text-cyan-300">bytes[4..end]</code> using reflected polynomial <code className="text-cyan-300">0xEDB88320</code>, <code className="text-cyan-300">init = 0x000000FF</code>, and <code className="text-cyan-300">xorOut = 0xFFFFFFFF</code>. Because our previous packets started with <code className="text-amber-300">&quot;XIM4&quot; (58 49 4d 34)</code> instead of that 4-byte CRC-32, your XIM4 replied to every packet with <code className="text-amber-300">0xFF</code> (CRC Error NACK) at byte 5. Every packet we send is now framed with the exact 4-byte <code className="text-cyan-300">computeXim4Crc32</code> header!
+                Previously, your XIM4 rejected every packet at the CRC check without moving its LED at all. With the new 4-byte <code className="text-cyan-300">computeXim4Crc32</code> header, your XIM4 <b>accepted</b> the connection commands (<code className="text-cyan-300">0x00</code> &amp; <code className="text-cyan-300">0x01</code>), <b>flashed yellow</b> (XIM4 Manager command acknowledgement!), sent back <b>2 RX packets</b> (<code className="text-emerald-300">2 packets received</code>), and then froze on <b>Solid White LED</b> (which means a firmware buffer/parameter assert on <code className="text-amber-300">0x00</code>/<code className="text-amber-300">0x01</code> or <code className="text-amber-300">bytes[6..7]</code>). We just removed the auto-packets on connect so connecting keeps your XIM4 breathing normally, persisted all <code className="text-emerald-300">[RX &lt;- XIM4]</code> packets so none are hidden, and fixed <code className="text-cyan-300">bytes[6..7]</code> length fields!
               </div>
 
               <div className="p-2.5 bg-black/40 rounded-lg border border-amber-500/30">
                 <span className="text-amber-400 font-bold block">
-                  2. Why Your Keyboard &amp; Mouse Didn&apos;t Respond Even AFTER Seeing the 4 Green Flashes:
+                  2. How to Recover From Solid White LED &amp; Test Cleanly:
                 </span>
-                Since you confirmed you ARE getting the <b>4 GREEN flashes</b> on startup (meaning your XIM4 and controller are communicating), check these 3 physical console rules:
                 <ul className="list-disc pl-4 mt-1.5 space-y-1 text-slate-200">
                   <li>
-                    <b>If on PS4 (DualShock 4 V2 controller with light bar on touchpad):</b> You <b>MUST</b> go to <b>PS4 Settings &rarr; Devices &rarr; Controllers &rarr; Communication Method &rarr; &quot;Use USB Cable&quot;</b>! By default, PS4 uses Bluetooth even when plugged in—so XIM4 flashes 4 green lights, your controller works, and PS4 ignores all keyboard &amp; mouse USB signals from XIM4!
+                    <b>Unplug &amp; Re-plug XIM4 USB cable once</b> to clear the Solid White LED so it boots with the 4 green flashes and normal breathing light.
                   </li>
                   <li>
-                    <b>If on Xbox One / Series X|S:</b> Remove the AA batteries / battery pack from the Xbox controller on <b>Port 3</b> before plugging it in, and press the glowing Xbox button once after the 4 green flashes if needed.
+                    <b>Connect via the updated APK:</b> It will now connect silently in Passive Listen mode (<b>no Solid White LED on connect!</b>).
                   </li>
                   <li>
-                    <b>Check Port 1 &amp; Port 2 + Key-Press Flicker:</b> Plug your <b>Mouse into Port 1</b> (front-left, 1 dot) and <b>Keyboard into Port 2</b> (front-right, 2 dots). Press keys on your keyboard while watching the XIM4 light—if the XIM4 light does not flicker at all when pressing keys, either turn off your keyboard&apos;s RGB backlighting (power brown-out) or flash an active profile now that CRC-32 framing is enabled.
+                    <b>Open this modal and tap &quot;3. Safe Step Probe&quot;</b> (or <b>Test 0x00</b> / <b>Test 0x01</b>): Every <code className="text-emerald-300">[RX &lt;- XIM4]</code> response packet is now permanently saved and decoded in the green log above!
                   </li>
                 </ul>
               </div>

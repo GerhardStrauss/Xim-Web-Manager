@@ -75,6 +75,8 @@ class XimService {
   private listeners: ((event: XimInputEvent) => void)[] = [];
   private rxListeners: ((hex: string, raw: Uint8Array) => void)[] = [];
   private txListeners: ((hex: string, bytesConfirmed: number) => void)[] = [];
+  private rxHistory: string[] = [];
+  private txHistory: string[] = [];
   private isCapturing = false;
 
   private nativeAndroidConnected = false;
@@ -131,6 +133,19 @@ class XimService {
 
   public getDiagnostics(): TransportDiagnostics {
     return this.transportDiagnostics;
+  }
+
+  public getRxHistory(): string[] {
+    return [...this.rxHistory];
+  }
+
+  public getTxHistory(): string[] {
+    return [...this.txHistory];
+  }
+
+  public clearPacketHistory() {
+    this.rxHistory = [];
+    this.txHistory = [];
   }
 
   public addRxListener(callback: (hex: string, raw: Uint8Array) => void) {
@@ -231,6 +246,7 @@ class XimService {
     this.transportDiagnostics.txPacketsSent = (this.transportDiagnostics.txPacketsSent || 0) + 1;
     this.transportDiagnostics.txBytesConfirmed = (this.transportDiagnostics.txBytesConfirmed || 0) + count;
     this.transportDiagnostics.lastTxHex = hex;
+    this.txHistory = [...this.txHistory.slice(-19), `[TX -> XIM4 (${count}B)] ${hex}`];
     this.txListeners.forEach(cb => cb(hex, count));
   }
 
@@ -244,6 +260,7 @@ class XimService {
     const annotatedHex = decoded ? `${rawHex} ${decoded.summary}` : rawHex;
     this.transportDiagnostics.rxPacketsReceived += 1;
     this.transportDiagnostics.lastRxHex = annotatedHex;
+    this.rxHistory = [...this.rxHistory.slice(-29), `[RX <- XIM4] ${annotatedHex}`];
     this.rxListeners.forEach(cb => cb(annotatedHex, bytes));
   }
 
@@ -568,13 +585,8 @@ class XimService {
       txPacketsSent: 0,
       txBytesConfirmed: 0,
       lastTxHex: null,
-      diagnosticNote: `Connected via Native Android APK Bluetooth Classic RFCOMM Socket (0x1101) to ${resolvedName} (${address}). XIM4 CRC-32 (init=0xFF) binary framing active!`
+      diagnosticNote: `Connected via Native Android APK Bluetooth Classic RFCOMM Socket (0x1101) to ${resolvedName} (${address}). Passive listen ready (no auto-packets sent on connect so XIM4 stays breathing).`
     };
-
-    // Send initial XIM4 CRC-32 framed wake/handshake packets over native RFCOMM socket
-    await this.sendNativeAndroidCommand(this.wrapXim4CrcPacket(new Uint8Array([0x00, 0x00, 0x00, 0x00])));
-    await new Promise(r => setTimeout(r, 80));
-    await this.sendNativeAndroidCommand(this.wrapXim4CrcPacket(new Uint8Array([0x01, 0x00, 0x00, 0x00])));
 
     return this.transportDiagnostics;
   }
@@ -1105,40 +1117,58 @@ class XimService {
     };
   }
 
+  /**
+   * Sends a single 8-byte XIM4 CRC-32 framed command packet [crc32(4B), cmd, b5, b6, b7]
+   * and waits 350ms to capture the exact 8+ byte RX response packet from the XIM4.
+   */
+  public async sendSingleCrcOpcode(
+    cmd: number,
+    b5: number = 0x00,
+    b6: number = 0x00,
+    b7: number = 0x00
+  ): Promise<{ sent: boolean; rxReceived: boolean; latestRx: string | null }> {
+    const rxBefore = this.transportDiagnostics.rxPacketsReceived;
+    const packet = this.wrapXim4CrcPacket(new Uint8Array([cmd & 0xff, b5 & 0xff, b6 & 0xff, b7 & 0xff]));
+    const res = await this.sendRawHardwarePacket(packet);
+    await new Promise(r => setTimeout(r, 350));
+    const rxAfter = this.transportDiagnostics.rxPacketsReceived;
+    return {
+      sent: res.sent,
+      rxReceived: rxAfter > rxBefore,
+      latestRx: this.transportDiagnostics.lastRxHex
+    };
+  }
+
   async syncProfileToHardware(profile: any, slotIndex: number = 0): Promise<boolean> {
-    let r = 0, g = 255, b = 255;
+    let r = 0, g = 254, b = 254;
     if (profile.color && profile.color.startsWith('#') && profile.color.length === 7) {
-      r = parseInt(profile.color.slice(1, 3), 16) || 0;
-      g = parseInt(profile.color.slice(3, 5), 16) || 255;
-      b = parseInt(profile.color.slice(5, 7), 16) || 255;
+      r = Math.min(254, parseInt(profile.color.slice(1, 3), 16) || 0);
+      g = Math.min(254, parseInt(profile.color.slice(3, 5), 16) || 254);
+      b = Math.min(254, parseInt(profile.color.slice(5, 7), 16) || 254);
     }
 
     const slot = slotIndex & 0x0f;
-    // All packets are framed with the exact 4-byte Little-Endian XIM4 CRC-32 header (init=0x000000FF, xorOut=0xFFFFFFFF)
-    // Frame 1: 8-byte Slot Select [crc32(4B), 0x04, slot, 0x00, 0x00]
+    // Frame 1: 8-byte Slot Select [crc32(4B), 0x04, slot, 0x00, 0x00] (bytes[6..7]=0x0000)
     const slotCmd = this.wrapXim4CrcPacket(new Uint8Array([0x04, slot, 0x00, 0x00]));
-    // Frame 2: 8-byte RGB LED Color [crc32(4B), 0x08, r, g, b]
+    // Frame 2: 8-byte RGB LED Color [crc32(4B), 0x08, r, g, b] (clamped to <=0xFE so bytes[6..7] is never 0xFFFF)
     const colorCmd08 = this.wrapXim4CrcPacket(new Uint8Array([0x08, r, g, b]));
-    // Frame 3: 8-byte RGB LED Color alt opcode 0x05 [crc32(4B), 0x05, r, g, b]
-    const colorCmd05 = this.wrapXim4CrcPacket(new Uint8Array([0x05, r, g, b]));
-    // Frame 4: 8-byte RGB LED Color alt opcode 0x07 [crc32(4B), 0x07, r, g, b]
-    const colorCmd07 = this.wrapXim4CrcPacket(new Uint8Array([0x07, r, g, b]));
+    // Frame 3: 11-byte length-prefixed RGB packet [crc32(4B), 0x08, slot, 0x03, 0x00, r, g, b]
+    const colorCmdLen = this.wrapXim4CrcPacket(new Uint8Array([0x08, slot, 0x03, 0x00, r, g, b]));
 
     const res1 = await this.sendRawHardwarePacket(slotCmd);
-    await new Promise(res => setTimeout(res, 85));
+    await new Promise(res => setTimeout(res, 140));
     const res2 = await this.sendRawHardwarePacket(colorCmd08);
-    await new Promise(res => setTimeout(res, 85));
-    await this.sendRawHardwarePacket(colorCmd05);
-    await new Promise(res => setTimeout(res, 85));
-    await this.sendRawHardwarePacket(colorCmd07);
-    await new Promise(res => setTimeout(res, 120));
+    await new Promise(res => setTimeout(res, 140));
+    await this.sendRawHardwarePacket(colorCmdLen);
+    await new Promise(res => setTimeout(res, 250));
 
     return res1.sent && res2.sent;
   }
 
   /**
-   * Sends a sweep of XIM4 CRC-32 framed 8-byte command packets (init=0x000000FF, xorOut=0xFFFFFFFF)
-   * over Bluetooth Classic SPP / USB and decodes every incoming 8-byte XIM4 response packet.
+   * Safe step-by-step XIM4 CRC-32 opcode scanner:
+   * Sends one 8-byte CRC-32 framed command at a time, waits 280ms for the XIM4 RX response,
+   * and stops immediately if any opcode causes the XIM4 to stop replying (so we know the exact opcode and response!).
    */
   public async probeXim4Protocol(): Promise<{
     framesSent: number;
@@ -1147,12 +1177,14 @@ class XimService {
     rxPacketsAfter: number;
     ackedCommands: string[];
     nackedCommands: string[];
+    haltedOnCommand?: string;
   }> {
     const rxBefore = this.transportDiagnostics.rxPacketsReceived;
     const txBefore = this.transportDiagnostics.txBytesConfirmed || 0;
 
     const ackedCommands: string[] = [];
     const nackedCommands: string[] = [];
+    let haltedOnCommand: string | undefined;
 
     const tempRxHandler = (_hex: string, rawBytes: Uint8Array) => {
       const decoded = this.decodeXim4RxPacket(rawBytes);
@@ -1169,31 +1201,36 @@ class XimService {
     this.addRxListener(tempRxHandler);
 
     try {
+      // Sweep non-destructive higher opcodes first before 0x00 / 0x01
       const candidateBodies: Uint8Array[] = [
-        new Uint8Array([0x00, 0x00, 0x00, 0x00]), // 0x00 Sync / Ping
-        new Uint8Array([0x01, 0x00, 0x00, 0x00]), // 0x01 Handshake
-        new Uint8Array([0x02, 0x01, 0x00, 0x00]), // 0x02 Input Telemetry Stream Enable
-        new Uint8Array([0x03, 0x00, 0x00, 0x00]), // 0x03 Status / Heartbeat
+        new Uint8Array([0x10, 0x00, 0x00, 0x00]), // 0x10 Version / Info Query
         new Uint8Array([0x04, 0x00, 0x00, 0x00]), // 0x04 Active Slot Select
-        new Uint8Array([0x05, 0x00, 0xff, 0xff]), // 0x05 LED / Config Query
+        new Uint8Array([0x03, 0x00, 0x00, 0x00]), // 0x03 Heartbeat / Status
+        new Uint8Array([0x02, 0x00, 0x00, 0x00]), // 0x02 Input Stream Query
         new Uint8Array([0x06, 0x00, 0x00, 0x00]), // 0x06 Read Config Slot
-        new Uint8Array([0x07, 0x00, 0xff, 0xff]), // 0x07 LED / Write Config
-        new Uint8Array([0x08, 0x00, 0xff, 0xff]), // 0x08 RGB LED Pulse (Cyan)
-        new Uint8Array([0x0a, 0x00, 0x00, 0x00]), // 0x0A Flash Begin
-        new Uint8Array([0x10, 0x00, 0x00, 0x00])  // 0x10 Firmware Version Query
+        new Uint8Array([0x08, 0x00, 0x00, 0x00]), // 0x08 LED Query
+        new Uint8Array([0x00, 0x00, 0x00, 0x00]), // 0x00 Sync / Ping (tested after safe opcodes)
+        new Uint8Array([0x01, 0x00, 0x00, 0x00])  // 0x01 Handshake / Mode (tested last)
       ];
 
       let sentCount = 0;
       for (const body of candidateBodies) {
+        const rxCountBeforeFrame = this.transportDiagnostics.rxPacketsReceived;
         const crcFramedPacket = this.wrapXim4CrcPacket(body);
         const res = await this.sendRawHardwarePacket(crcFramedPacket);
         if (res.sent) sentCount++;
-        // 110ms spacing prevents RFCOMM UART coalescing and lets XIM4 reply to each 8-byte frame
-        await new Promise(r => setTimeout(r, 110));
+
+        // Wait 280ms for XIM4 to send its 8-byte response to this specific command
+        await new Promise(r => setTimeout(r, 280));
+        const rxCountAfterFrame = this.transportDiagnostics.rxPacketsReceived;
+
+        if (rxCountAfterFrame === rxCountBeforeFrame) {
+          haltedOnCommand = `0x${body[0].toString(16).padStart(2, '0')}`;
+          break;
+        }
       }
 
-      // Wait 450ms after the final frame so Android RFCOMM delivers all incoming XIM4 response packets
-      await new Promise(r => setTimeout(r, 450));
+      await new Promise(r => setTimeout(r, 200));
       const txAfter = this.transportDiagnostics.txBytesConfirmed || 0;
       return {
         framesSent: sentCount,
@@ -1201,7 +1238,8 @@ class XimService {
         rxPacketsBefore: rxBefore,
         rxPacketsAfter: this.transportDiagnostics.rxPacketsReceived,
         ackedCommands,
-        nackedCommands
+        nackedCommands,
+        haltedOnCommand
       };
     } finally {
       this.removeRxListener(tempRxHandler);
@@ -1411,14 +1449,14 @@ class XimService {
       notify(15, `Opening ${activeTransportName} for Slot ${slotIndex + 1} write (XIM4 CRC-32 framing)...`);
 
       const flashBeginCmd = this.wrapXim4CrcPacket(
-        new Uint8Array([0x0A, slotIndex & 0x0F, payload.length & 0xFF, (payload.length >> 8) & 0xFF])
+        new Uint8Array([0x0A, slotIndex & 0x0F, 0x00, 0x00])
       );
       const beginRes = await this.sendRawHardwarePacket(flashBeginCmd);
       if (!beginRes.sent) {
         throw new Error(beginRes.error || 'Hardware rejected Flash Begin packet (0x0A)');
       }
 
-      await new Promise(r => setTimeout(r, 85));
+      await new Promise(r => setTimeout(r, 110));
 
       const CHUNK_SIZE = isNativeAndroidWritable || isSerialWritable || isWebUsbWritable ? 32 : 16;
       const totalChunks = Math.ceil(payload.length / CHUNK_SIZE);
@@ -1429,11 +1467,12 @@ class XimService {
         const start = i * CHUNK_SIZE;
         const slice = payload.subarray(start, Math.min(start + CHUNK_SIZE, payload.length));
 
+        // bytes[6..7] (chunkBody[2..3]) is Little-Endian uint16 length of the trailing slice (32 bytes = 0x20, 0x00)
         const chunkBody = new Uint8Array(4 + slice.length);
         chunkBody[0] = 0x0B;
         chunkBody[1] = i;
-        chunkBody[2] = totalChunks;
-        chunkBody[3] = slice.length;
+        chunkBody[2] = slice.length & 0xff;
+        chunkBody[3] = (slice.length >> 8) & 0xff;
         chunkBody.set(slice, 4);
 
         const crcChunkPacket = this.wrapXim4CrcPacket(chunkBody);
@@ -1445,19 +1484,19 @@ class XimService {
         bytesSent += slice.length;
         const pct = Math.round(25 + ((i + 1) / totalChunks) * 55);
         notify(pct, `Transmitted CRC-32 Frame ${i + 1}/${totalChunks} (${bytesSent}/${payload.length} bytes)...`);
-        await new Promise(r => setTimeout(r, 75));
+        await new Promise(r => setTimeout(r, 95));
       }
 
       notify(85, 'Committing CRC-32 checksum to XIM4 EEPROM...');
       const commitCmd = this.wrapXim4CrcPacket(
-        new Uint8Array([0x0C, slotIndex & 0x0F, payload[318], payload[319]])
+        new Uint8Array([0x0C, slotIndex & 0x0F, 0x00, 0x00])
       );
       const commitRes = await this.sendRawHardwarePacket(commitCmd);
       if (!commitRes.sent) {
         throw new Error(commitRes.error || 'Hardware rejected Flash Commit command (0x0C)');
       }
 
-      await new Promise(r => setTimeout(r, 110));
+      await new Promise(r => setTimeout(r, 120));
 
       notify(95, 'Activating Slot & Sending CRC-32 LED Color Command...');
       await this.syncProfileToHardware(profile, slotIndex);
